@@ -1,0 +1,15 @@
+[Unit]
+Description=Monitoring.Agent system monitor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+User=monitoring-agent
+WorkingDirectory=/opt/monitoring-agent
+ExecStart=/opt/monitoring-agent/Monitoring.Agent
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
