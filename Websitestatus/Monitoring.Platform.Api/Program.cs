@@ -1,0 +1,27 @@
+using Monitoring.Platform.Api;
+using Monitoring.Platform.Api.Endpoints;
+using Monitoring.Platform.Api.Services;
+
+if (args.Length > 0 && args[0] == "issue-enrollment-token")
+{
+    return await EnrollmentTokenCommand.RunAsync(args[1..]);
+}
+
+var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddOpenApi();
+builder.Services.AddProblemDetails();
+builder.Services.Configure<PlatformOptions>(builder.Configuration.GetSection("Platform"));
+builder.Services.AddSingleton<IAgentRegistry, SqliteAgentRegistry>();
+
+var app = builder.Build();
+app.UseExceptionHandler();
+app.UseStatusCodePages();
+if (app.Environment.IsDevelopment())
+{
+    app.MapOpenApi();
+}
+
+app.MapAgentRegistration();
+await app.Services.GetRequiredService<IAgentRegistry>().InitializeAsync(app.Lifetime.ApplicationStopping);
+await app.RunAsync();
+return 0;

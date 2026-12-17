@@ -7,6 +7,11 @@ Wants=network-online.target
 Type=notify
 User=monitoring-agent
 WorkingDirectory=/opt/monitoring-agent
+StateDirectory=monitoring-agent
+StateDirectoryMode=0700
+Environment=Registration__BaseUrl=https://monitor.company.local
+Environment=Registration__EnrollmentTokenFilePath=/etc/monitoring-agent/enrollment-token
+Environment=Registration__CredentialFilePath=/var/lib/monitoring-agent/agent-state.bin
 ExecStart=/opt/monitoring-agent/Monitoring.Agent
 Restart=on-failure
 RestartSec=5

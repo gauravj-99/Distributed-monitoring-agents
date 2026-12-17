@@ -1,10 +1,16 @@
-# Monitoring.Agent
+# Monitoring.Agent and registration platform
 
-`Monitoring.Agent` is a cross-platform .NET 10 Worker Service for monitoring
-Windows and Linux servers. It has independent CPU, memory, disk, network, and
-machine-information collectors. Process-level metrics are not included.
+The solution contains two applications:
 
-## Metrics and semantics
+- `Monitoring.Agent`: a .NET 10 Windows/Linux worker that collects machine
+  health metrics.
+- `Monitoring.Platform.Api`: a .NET 11 minimal API that authenticates agents
+  and stores server registrations in SQLite.
+
+The agent requires the .NET 10 runtime. The API requires the .NET 11 ASP.NET
+Core runtime. Both can be published for their server OS and architecture.
+
+## Agent metrics
 
 - **CPU:** system-wide utilization, calculated from Windows system-time counters
   or Linux aggregate `/proc/stat` counters between samples.
@@ -14,65 +20,144 @@ machine-information collectors. Process-level metrics are not included.
 - **Disk:** used capacity percentage for ready fixed volumes as reported by
   `DriveInfo`; this is volume capacity, not disk I/O throughput.
 - **Network:** received and sent bytes per second for active connections
-  (Windows) or active non-loopback interfaces (Linux). Rates are calculated
-  from cumulative counter deltas divided by elapsed sample time. A new
-  interface, first sample, or reset counter has no rate until a valid pair of
-  samples is available.
-- **Machine:** machine name, OS description, OS architecture, and uptime since
-  the operating system started.
+  (Windows) or active non-loopback interfaces (Linux). Rates use cumulative
+  counter deltas divided by elapsed sample time. A first sample, new interface,
+  or reset counter has no rate until valid consecutive samples are available.
+- **Machine:** machine name, hostname, OS description, architecture, and uptime.
 
-CPU, memory, disk, network, and machine information are collected independently.
-Resource health is Good below 70%, Warning from 70% through 90%, and Critical
-above 90%. Overall health is Critical if any measured resource is Critical;
-otherwise it is Unknown if a required resource reading is unavailable, Warning
-if any is Warning, and Good if all are Good. Network counters and machine
-information are informational and do not determine health.
+The backend's `collectionIntervalSeconds` response controls the agent's sample
+interval. `telemetryHost` and `udpPort` are returned and persisted for a later
+telemetry step; this step does not send telemetry.
 
-The agent requires Windows or Linux. Windows CPU and memory readings use native
-system APIs; Linux CPU and memory readings use `/proc`. Collection failures are
-logged; an unrecoverable CPU or memory failure stops the worker instead of
-reporting healthy values.
+## Registration security and lifecycle
 
-## Run locally
+The agent sends `POST /api/agents/register` over HTTPS. It sends its machine
+details as JSON and its credential in the `Authorization: Bearer` header, never
+in the URL or request body. The API rejects non-HTTPS requests.
+
+1. An operator issues a time-limited enrollment token using the backend CLI.
+   The API stores only its SHA-256 hash; the plaintext token is displayed once.
+2. The agent sends the token over HTTPS. The backend consumes it, upserts the
+   server record, and returns a unique agent credential in that authenticated
+   TLS response.
+3. The agent saves its credential using Windows DPAPI or a Linux file readable
+   only by its owner, then deletes the enrollment-token file. On later starts it
+   re-registers with the saved credential.
+4. The backend stores only a hash of each agent credential. A consumed token can
+   recover the same credential for up to 10 minutes if the initial response was
+   lost; retries must identify the same machine and hostname.
+
+The backend derives agent credentials with a stable, secret 256-bit key supplied
+through `Platform__CredentialDerivationKey`. Keep this key in a deployment
+secret manager, preserve it across restarts, and never commit or log it. Do not
+put enrollment tokens or agent credentials in application settings, command
+history, or logs. Restrict access to the enrollment-token file; on Linux it must
+have owner-only permissions.
+
+## Run the API locally
+
+From the solution directory (the directory containing `Websitestatus.sln`),
+trust a local HTTPS development certificate and create a secret key in the
+current PowerShell session:
 
 ```powershell
-dotnet run --project .\Monitoring.Agent.csproj
+dotnet dev-certs https --trust
+$keyBytes = New-Object byte[] 32
+$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+$rng.GetBytes($keyBytes)
+$env:Platform__CredentialDerivationKey = [Convert]::ToBase64String($keyBytes)
+$rng.Dispose()
 ```
 
-The first report follows a one-second sampling period; reports follow about
-every five seconds. Stop a foreground run with Ctrl+C.
-
-## Install on Windows
-
-Publish for the server architecture, copy the output to a stable location, then
-run an elevated PowerShell prompt:
+In that same session, issue a token and then run the API:
 
 ```powershell
-dotnet publish .\Monitoring.Agent.csproj -c Release -r win-x64 --self-contained false
-.\scripts\install-windows-service.ps1 -ExecutablePath .\bin\Release\net10.0\win-x64\publish\Monitoring.Agent.exe
+dotnet run --project .\Monitoring.Platform.Api\Monitoring.Platform.Api.csproj -- issue-enrollment-token 24
+dotnet run --project .\Monitoring.Platform.Api\Monitoring.Platform.Api.csproj
 ```
 
-Use `win-arm64` instead of `win-x64` for ARM64 servers. The script registers
-`Monitoring.Agent` to start automatically and starts it. Install the .NET 10
-runtime on the server for framework-dependent deployments.
+The first command prints the enrollment token once. Provision it to the agent
+through a secure deployment channel and store it in a file accessible only to
+the agent service identity. Do not redirect token output to logs or source
+control. The API's development OpenAPI document is available at
+`https://localhost:7443/openapi/v1.json`.
 
-## Install on Linux with systemd
+The default SQLite database is `data/agent-registry.db` relative to the API's
+working directory. Override `Platform__DatabasePath` for deployment. Configure
+`Platform__TelemetryHost`, `Platform__UdpPort`, and
+`Platform__CollectionIntervalSeconds` through environment variables as needed.
+Production API hosting must use a trusted HTTPS certificate.
 
-Publish for the server architecture and copy the publish output to
-`/opt/monitoring-agent`:
+## Run the agent locally
+
+Configure `Registration__BaseUrl` to the HTTPS API URL and set
+`Registration__EnrollmentTokenFilePath` to the protected token file. The
+credential store defaults to the current user's local application data when
+running interactively.
+
+```powershell
+$env:Registration__BaseUrl = "https://localhost:7443"
+$env:Registration__EnrollmentTokenFilePath = "$env:LOCALAPPDATA\Monitoring.Agent\enrollment-token"
+dotnet run --project .\Websitestatus\Monitoring.Agent.csproj
+```
+
+The API must be running and the enrollment token file must already exist. The
+agent registers before starting metric collection. Reports then follow the
+interval returned by the API.
+
+## Install the agent on Windows
+
+Publish for the server architecture, provision `Registration__BaseUrl` and a
+restricted enrollment-token file for the service identity, then run an elevated
+PowerShell prompt:
+
+```powershell
+dotnet publish .\Websitestatus\Monitoring.Agent.csproj -c Release -r win-x64 --self-contained false
+.\Websitestatus\scripts\install-windows-service.ps1 -ExecutablePath .\Websitestatus\bin\Release\net10.0\win-x64\publish\Monitoring.Agent.exe
+```
+
+The service defaults to LocalSystem. Its saved credential is protected using
+DPAPI for that Windows identity. Install the .NET 10 runtime on the server for a
+framework-dependent deployment.
+
+## Install the agent on Linux with systemd
+
+Publish for the server architecture, copy the output to `/opt/monitoring-agent`,
+and edit the example unit's API host:
 
 ```sh
-dotnet publish Monitoring.Agent.csproj -c Release -r linux-x64 --self-contained false
+dotnet publish ./Websitestatus/Monitoring.Agent.csproj -c Release -r linux-x64 --self-contained false
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin monitoring-agent
 sudo install -d -o root -g root /opt/monitoring-agent
-sudo cp -a bin/Release/net10.0/linux-x64/publish/. /opt/monitoring-agent/
-sudo install -m 0644 deploy/systemd/monitoring-agent.service /etc/systemd/system/monitoring-agent.service
+sudo cp -a Websitestatus/bin/Release/net10.0/linux-x64/publish/. /opt/monitoring-agent/
+sudo install -m 0644 Websitestatus/deploy/systemd/monitoring-agent.service /etc/systemd/system/monitoring-agent.service
+```
+
+Create `/etc/monitoring-agent/enrollment-token` through your secret-provisioning
+tool, owned by `monitoring-agent` with mode `0600`. The unit creates a private
+state directory for the saved credential. Then start the service:
+
+```sh
 sudo systemctl daemon-reload
 sudo systemctl enable --now monitoring-agent
 ```
 
 Use `linux-arm64` for ARM64 servers. Install the .NET 10 runtime on the server
-for framework-dependent deployments. Adjust the systemd unit's user and paths
-if the agent is installed elsewhere.
+for a framework-dependent deployment.
 
-Run the focused tests with `dotnet test .\Tests\Websitestatus.Tests.csproj`.
+## Tests
+
+Run the agent collector and credential-storage tests:
+
+```powershell
+dotnet test .\Websitestatus\Tests\Websitestatus.Tests.csproj
+```
+
+Run the API enrollment and credential lifecycle tests:
+
+```powershell
+dotnet test .\Monitoring.Platform.Api.Tests\Monitoring.Platform.Api.Tests.csproj
+```
+
+The API tests target .NET 11 because the available environment does not have
+the .NET 10 ASP.NET Core runtime installed.

@@ -9,11 +9,9 @@ public sealed class Worker(
     DiskMonitoringService disk,
     NetworkMonitoringService network,
     MachineMonitoringService machine,
+    AgentRegistrationState registrationState,
     HealthService health) : BackgroundService
 {
-    private static readonly TimeSpan Interval = TimeSpan.FromSeconds(5);
-
-
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         cpu.StartSampling();
@@ -70,7 +68,9 @@ public sealed class Worker(
                 memoryReading.TotalBytes / gibibyte, memoryReading.UsagePercentage, memoryHealth,
                 string.Join(", ", disks), networks.Count > 0 ? string.Join("; ", networks) : "unavailable",
                 machineInfo.Uptime, health.GetOverallHealth(statuses));
-            await Task.Delay(Interval, stoppingToken);
+            int intervalSeconds = registrationState.Current?.CollectionIntervalSeconds
+                ?? throw new InvalidOperationException("The agent has no server registration configuration.");
+            await Task.Delay(TimeSpan.FromSeconds(intervalSeconds), stoppingToken);
         }
     }
 }

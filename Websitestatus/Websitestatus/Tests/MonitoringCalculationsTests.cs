@@ -1,4 +1,10 @@
 using System.Diagnostics;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Websitestatus.Services;
 using Xunit;
 
@@ -73,4 +79,132 @@ public class MonitoringCalculationsTests
         Assert.False(NetworkMonitoringService.TryGetNetworkRates(previous, new("Ethernet", 100, 199, 20), out _, out _));
         Assert.False(NetworkMonitoringService.TryGetNetworkRates(previous, new("Ethernet", 101, 201, 10), out _, out _));
     }
+
+    [Fact]
+    public async Task AgentCredentialIsProtectedAndCanBeReloaded()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), $"agent-state-{Guid.NewGuid():N}");
+        string credentialPath = Path.Combine(directory, "agent-state.bin");
+        string tokenPath = Path.Combine(directory, "enrollment-token");
+        var store = new AgentCredentialStore(Options.Create(new AgentRegistrationOptions
+        {
+            CredentialFilePath = credentialPath,
+            EnrollmentTokenFilePath = tokenPath
+        }));
+        var state = new AgentLocalState(
+            "long-lived-agent-credential",
+            new AgentRegistrationResponse("server-1", "telemetry.example.test", 5000, 5, "Registered", null));
+
+        try
+        {
+            Directory.CreateDirectory(directory);
+            await File.WriteAllTextAsync(tokenPath, "single-use-enrollment-token");
+            await store.SaveAsync(state, CancellationToken.None);
+            string storedContents = Encoding.UTF8.GetString(await File.ReadAllBytesAsync(credentialPath));
+            Assert.DoesNotContain(state.AgentCredential, storedContents, StringComparison.Ordinal);
+            Assert.Equal(state, await store.LoadAsync(CancellationToken.None));
+
+            store.DeleteEnrollmentToken();
+            Assert.False(File.Exists(tokenPath));
+        }
+        finally
+        {
+            if (Directory.Exists(directory))
+            {
+                Directory.Delete(directory, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task AgentRegistrationUsesEnrollmentTokenOnceAndSavedCredentialOnNextStart()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), $"agent-registration-{Guid.NewGuid():N}");
+        string credentialPath = Path.Combine(directory, "agent-state.bin");
+        string tokenPath = Path.Combine(directory, "enrollment-token");
+        const string enrollmentToken = "one-time-enrollment-token-with-enough-entropy";
+        const string agentCredential = "persistent-agent-credential";
+        var options = Options.Create(new AgentRegistrationOptions
+        {
+            BaseUrl = "https://platform.example.test",
+            CredentialFilePath = credentialPath,
+            EnrollmentTokenFilePath = tokenPath
+        });
+        var credentialStore = new AgentCredentialStore(options);
+        var registrationState = new AgentRegistrationState();
+        int requests = 0;
+        string? firstBody = null;
+        var firstFactory = new CallbackHttpClientFactory(async (request, cancellationToken) =>
+        {
+            requests++;
+            Assert.Equal(new AuthenticationHeaderValue("Bearer", enrollmentToken), request.Headers.Authorization);
+            firstBody = await request.Content!.ReadAsStringAsync(cancellationToken);
+            return JsonResponse(new AgentRegistrationResponse(
+                "server-1", "telemetry.example.test", 5000, 12, "Registered", agentCredential));
+        });
+
+        try
+        {
+            Directory.CreateDirectory(directory);
+            await File.WriteAllTextAsync(tokenPath, enrollmentToken);
+            var firstService = new AgentRegistrationService(
+                firstFactory,
+                options,
+                new MachineMonitoringService(),
+                credentialStore,
+                registrationState,
+                NullLogger<AgentRegistrationService>.Instance);
+            await firstService.StartAsync(CancellationToken.None);
+
+            Assert.Equal(1, requests);
+            Assert.DoesNotContain(enrollmentToken, firstBody, StringComparison.Ordinal);
+            Assert.False(File.Exists(tokenPath));
+            Assert.Equal(12, registrationState.Current?.CollectionIntervalSeconds);
+
+            var secondFactory = new CallbackHttpClientFactory((request, _) =>
+            {
+                Assert.Equal(new AuthenticationHeaderValue("Bearer", agentCredential), request.Headers.Authorization);
+                return Task.FromResult(JsonResponse(new AgentRegistrationResponse(
+                    "server-1", "telemetry.example.test", 5000, 8, "Registered", null)));
+            });
+            var secondService = new AgentRegistrationService(
+                secondFactory,
+                options,
+                new MachineMonitoringService(),
+                credentialStore,
+                registrationState,
+                NullLogger<AgentRegistrationService>.Instance);
+            await secondService.StartAsync(CancellationToken.None);
+
+            Assert.Equal(8, registrationState.Current?.CollectionIntervalSeconds);
+            Assert.Equal(agentCredential, (await credentialStore.LoadAsync(CancellationToken.None))?.AgentCredential);
+        }
+        finally
+        {
+            if (Directory.Exists(directory))
+            {
+                Directory.Delete(directory, recursive: true);
+            }
+        }
+    }
+
+    private static HttpResponseMessage JsonResponse(AgentRegistrationResponse response) => new(HttpStatusCode.OK)
+    {
+        Content = JsonContent.Create(response)
+    };
+
+    private sealed class CallbackHttpClientFactory(
+        Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> callback) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(new CallbackHttpMessageHandler(callback));
+    }
+
+    private sealed class CallbackHttpMessageHandler(
+        Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> callback) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken) =>
+            callback(request, cancellationToken);
+    }
+
 }

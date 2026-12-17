@@ -1,0 +1,39 @@
+@baseUrl = https://localhost:7443
+@enrollmentToken = replace-with-a-token-issued-by-the-local-cli
+@agentCredential = replace-with-the-credential-returned-on-first-registration
+
+### Register with a one-time enrollment token
+POST {{baseUrl}}/api/agents/register
+Authorization: Bearer {{enrollmentToken}}
+Content-Type: application/json
+
+{
+  "machineName": "SERVER-001",
+  "hostname": "server001.company.local",
+  "operatingSystem": "Linux",
+  "agentVersion": "1.0.0"
+}
+
+### Register again with the saved per-agent credential
+POST {{baseUrl}}/api/agents/register
+Authorization: Bearer {{agentCredential}}
+Content-Type: application/json
+
+{
+  "machineName": "SERVER-001",
+  "hostname": "server001.company.local",
+  "operatingSystem": "Linux",
+  "agentVersion": "1.0.0"
+}
+
+### Invalid bearer credentials return 401 Problem Details
+POST {{baseUrl}}/api/agents/register
+Authorization: Bearer invalid-token
+Content-Type: application/json
+
+{
+  "machineName": "SERVER-001",
+  "hostname": "server001.company.local",
+  "operatingSystem": "Linux",
+  "agentVersion": "1.0.0"
+}
