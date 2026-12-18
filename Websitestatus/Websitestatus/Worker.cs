@@ -1,3 +1,5 @@
+using System.Net;
+using System.Text.Json;
 using Websitestatus.Services;
 
 namespace Websitestatus;
@@ -20,57 +22,79 @@ public sealed class Worker(
 
         while (!stoppingToken.IsCancellationRequested)
         {
+            AgentRegistrationResponse configuration = registrationState.Current
+                ?? throw new InvalidOperationException("The agent has no server registration configuration.");
             double cpuUsage = cpu.GetUsage();
             var memoryReading = memory.GetUsage();
             var diskReadings = disk.GetUsage();
             var machineInfo = machine.GetInformation();
-            const double gibibyte = 1024d * 1024 * 1024;
-            var cpuHealth = health.GetHealth(cpuUsage);
-            var memoryHealth = health.GetHealth(memoryReading.UsagePercentage);
-
-            var statuses = new List<HealthStatus> { cpuHealth, memoryHealth };
-            var disks = new List<string>();
-            foreach (var reading in diskReadings)
-            {
-                var diskHealth = reading.UsagePercentage is double usage
-                    ? health.GetHealth(usage)
-                    : HealthStatus.Unknown;
-                statuses.Add(diskHealth);
-                if (reading.UsagePercentage is double percentage)
-                {
-                    disks.Add(FormattableString.Invariant($"{reading.Name} {percentage:F2}% ({diskHealth})"));
-                }
-                else
-                {
-                    disks.Add($"{reading.Name} unavailable");
-                }
-            }
-
-            var networks = new List<string>();
-            foreach (var reading in network.Sample())
-            {
-                if (reading.ReceivedBytesPerSecond is double receivedRate &&
-                    reading.SentBytesPerSecond is double sentRate)
-                {
-                    networks.Add(FormattableString.Invariant(
-                        $"{reading.Name} received {receivedRate:F2} B/s, sent {sentRate:F2} B/s"));
-                }
-                else
-                {
-                    networks.Add($"{reading.Name} rate unavailable");
-                }
-            }
+            IReadOnlyList<NetworkReading> networkReadings = network.Sample();
+            AgentTelemetryEnvelope envelope = BuildTelemetryEnvelope(
+                configuration,
+                machineInfo,
+                Dns.GetHostName(),
+                DateTimeOffset.UtcNow,
+                cpuUsage,
+                memoryReading,
+                diskReadings,
+                networkReadings,
+                health);
 
             logger.LogInformation(
-                "Machine: {MachineName} | OS: {OperatingSystem} ({Architecture}) | CPU: {CpuUsage:F2}% ({CpuHealth}) | Memory: {MemoryUsedGiB:F2}/{MemoryTotalGiB:F2} GiB, {MemoryUsage:F2}% ({MemoryHealth}) | Disks: {Disks} | Network: {Network} | Uptime: {Uptime} | Overall: {SystemHealth}",
-                machineInfo.MachineName, machineInfo.OperatingSystem, machineInfo.Architecture,
-                cpuUsage, cpuHealth, memoryReading.UsedBytes / gibibyte,
-                memoryReading.TotalBytes / gibibyte, memoryReading.UsagePercentage, memoryHealth,
-                string.Join(", ", disks), networks.Count > 0 ? string.Join("; ", networks) : "unavailable",
-                machineInfo.Uptime, health.GetOverallHealth(statuses));
-            int intervalSeconds = registrationState.Current?.CollectionIntervalSeconds
-                ?? throw new InvalidOperationException("The agent has no server registration configuration.");
-            await Task.Delay(TimeSpan.FromSeconds(intervalSeconds), stoppingToken);
+                "Collected telemetry envelope: {TelemetryEnvelope}",
+                JsonSerializer.Serialize(envelope, JsonSerializerOptions.Web));
+            await Task.Delay(TimeSpan.FromSeconds(configuration.CollectionIntervalSeconds), stoppingToken);
         }
+    }
+
+    internal static AgentTelemetryEnvelope BuildTelemetryEnvelope(
+        AgentRegistrationResponse configuration,
+        MachineInformation machineInfo,
+        string hostname,
+        DateTimeOffset collectedAtUtc,
+        double cpuUsage,
+        MemoryReading memoryReading,
+        IReadOnlyList<DiskReading> diskReadings,
+        IReadOnlyList<NetworkReading> networkReadings,
+        HealthService health)
+    {
+        HealthStatus cpuHealth = health.GetHealth(cpuUsage);
+        HealthStatus memoryHealth = health.GetHealth(memoryReading.UsagePercentage);
+        var statuses = new List<HealthStatus> { cpuHealth, memoryHealth };
+        var disks = new List<DiskTelemetry>(diskReadings.Count);
+        foreach (DiskReading reading in diskReadings)
+        {
+            HealthStatus diskHealth = reading.UsagePercentage is double usage
+                ? health.GetHealth(usage)
+                : HealthStatus.Unknown;
+            statuses.Add(diskHealth);
+            disks.Add(new DiskTelemetry(reading.Name, reading.UsagePercentage, diskHealth));
+        }
+
+        var networks = networkReadings.Select(reading => new NetworkTelemetry(
+            reading.Name,
+            reading.ReceivedBytes,
+            reading.SentBytes,
+            reading.ReceivedBytesPerSecond,
+            reading.SentBytesPerSecond)).ToArray();
+
+        return new AgentTelemetryEnvelope(
+            configuration.ServerId,
+            collectedAtUtc,
+            new MachineTelemetry(
+                machineInfo.MachineName,
+                hostname,
+                machineInfo.OperatingSystem,
+                machineInfo.Architecture,
+                machineInfo.Uptime.TotalSeconds),
+            new CpuTelemetry(cpuUsage, cpuHealth),
+            new MemoryTelemetry(
+                memoryReading.TotalBytes,
+                memoryReading.UsedBytes,
+                memoryReading.UsagePercentage,
+                memoryHealth),
+            disks,
+            networks,
+            health.GetOverallHealth(statuses));
     }
 }

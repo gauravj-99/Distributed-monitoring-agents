@@ -25,9 +25,13 @@ Core runtime. Both can be published for their server OS and architecture.
   or reset counter has no rate until valid consecutive samples are available.
 - **Machine:** machine name, hostname, OS description, architecture, and uptime.
 
-The backend's `collectionIntervalSeconds` response controls the agent's sample
-interval. `telemetryHost` and `udpPort` are returned and persisted for a later
-telemetry step; this step does not send telemetry.
+At each collection interval, the worker combines machine information and all
+collector readings into one `AgentTelemetryEnvelope`, including a UTC sample
+timestamp and overall health. The envelope is currently written as one
+structured JSON log entry; it is not sent to the backend yet. The backend's
+`collectionIntervalSeconds` response controls the sample interval.
+`telemetryHost` and `udpPort` are returned and persisted for a later telemetry
+transport step.
 
 ## Registration security and lifecycle
 

@@ -5,6 +5,7 @@ using System.Net.Http.Json;
 using System.Text;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Websitestatus;
 using Websitestatus.Services;
 using Xunit;
 
@@ -35,6 +36,35 @@ public class MonitoringCalculationsTests
         Assert.Equal(HealthStatus.Unknown, _health.GetOverallHealth([HealthStatus.Warning, HealthStatus.Unknown]));
         Assert.Equal(HealthStatus.Critical, _health.GetOverallHealth([HealthStatus.Unknown, HealthStatus.Critical]));
         Assert.Equal(HealthStatus.Unknown, _health.GetOverallHealth([]));
+    }
+
+    [Fact]
+    public void TelemetryEnvelopeCombinesMachineAndCollectorReadingsForOneSample()
+    {
+        var configuration = new AgentRegistrationResponse(
+            "server-1", "telemetry.example.test", 5000, 5, "Registered", null);
+        var collectedAt = DateTimeOffset.Parse("2026-12-17T10:00:00Z");
+        AgentTelemetryEnvelope envelope = Worker.BuildTelemetryEnvelope(
+            configuration,
+            new MachineInformation("server-1", "Linux", "X64", TimeSpan.FromMinutes(10)),
+            "server-1.local",
+            collectedAt,
+            35,
+            new MemoryReading(1000, 400),
+            [new DiskReading("/", 70), new DiskReading("/mnt", null)],
+            [new NetworkReading("eth0", 1200, 800, 100, 50)],
+            _health);
+
+        Assert.Equal("server-1", envelope.ServerId);
+        Assert.Equal(collectedAt, envelope.CollectedAtUtc);
+        Assert.Equal("server-1.local", envelope.Machine.Hostname);
+        Assert.Equal(600, envelope.Machine.UptimeSeconds);
+        Assert.Equal(35, envelope.Cpu.UsagePercentage);
+        Assert.Equal(HealthStatus.Warning, envelope.Disks[0].Health);
+        Assert.Equal(HealthStatus.Unknown, envelope.Disks[1].Health);
+        Assert.Equal(1200, envelope.NetworkInterfaces[0].ReceivedBytes);
+        Assert.Equal(100, envelope.NetworkInterfaces[0].ReceivedBytesPerSecond);
+        Assert.Equal(HealthStatus.Unknown, envelope.OverallHealth);
     }
 
     [Fact]
