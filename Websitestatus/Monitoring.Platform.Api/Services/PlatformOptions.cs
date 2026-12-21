@@ -21,6 +21,9 @@ public sealed class PlatformOptions
     /// <summary>The bounded number of authenticated telemetry packets awaiting processing.</summary>
     public int TelemetryQueueCapacity { get; set; } = 1000;
 
+    /// <summary>The number of concurrent workers that consume validated telemetry packets.</summary>
+    public int TelemetryWorkerCount { get; set; } = 2;
+
     /// <summary>The requested agent collection interval in seconds.</summary>
     public int CollectionIntervalSeconds { get; set; } = 5;
 }

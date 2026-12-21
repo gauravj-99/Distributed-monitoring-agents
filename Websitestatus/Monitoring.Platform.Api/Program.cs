@@ -16,6 +16,8 @@ builder.Services.AddSingleton(provider =>
     new TelemetryProcessingQueue(
         provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<PlatformOptions>>()
             .Value.TelemetryQueueCapacity));
+builder.Services.AddSingleton<LatestTelemetryState>();
+builder.Services.AddHostedService<TelemetryProcessingService>();
 builder.Services.AddHostedService<TelemetryUdpCollector>();
 
 var app = builder.Build();

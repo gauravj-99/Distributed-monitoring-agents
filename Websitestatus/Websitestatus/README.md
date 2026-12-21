@@ -50,11 +50,18 @@ from server time, invalid metric values, and duplicate/out-of-order sequence
 numbers within the running collector process. Replay tracking is in-memory and
 resets when the collector restarts; timestamp validation limits stale packets
 but does not provide durable replay history. Accepted messages enter a bounded
-in-memory channel (`Platform__TelemetryQueueCapacity`, default 1000). The API
-currently has no processing worker consuming that queue; implementing consumers
-and persistence is a later step. Until then the queue eventually fills and new
-packets are dropped with a debug-level rejection log. The queue is not durable:
-pending packets are lost if the API stops.
+in-memory channel (`Platform__TelemetryQueueCapacity`, default 1000), consumed
+by `Platform__TelemetryWorkerCount` concurrent workers (default 2). When the
+queue is full, the receive loop never blocks: it drops the newest packet and
+records an enqueue failure and drop. Workers update each server's latest
+in-memory telemetry snapshot. This is not historical persistence; queued and
+snapshot data are lost if the API stops.
+
+The API publishes `telemetry.queue.depth`, `telemetry.queue.enqueued`,
+`telemetry.queue.enqueue_failures`, `telemetry.dropped`, `telemetry.processed`,
+and `telemetry.processing_latency` instruments through the
+`Monitoring.Platform.Api.Telemetry` .NET Meter. Processing latency measures
+elapsed time from enqueue until the worker updates the in-memory snapshot.
 
 ## Registration security and lifecycle
 
@@ -118,14 +125,18 @@ API with:
 dotnet run --project .\Monitoring.Platform.Api\Monitoring.Platform.Api.csproj -- --Logging:LogLevel:Monitoring.Platform.Api.Services.TelemetryUdpCollector=Debug
 ```
 
+Add `--Logging:LogLevel:Monitoring.Platform.Api.Services.TelemetryProcessingService=Debug`
+to that command to see processing-worker messages as well.
+
 The API's development OpenAPI document is available at
 `https://localhost:7443/openapi/v1.json`.
 
 The default SQLite database is `data/agent-registry.db` relative to the API's
 working directory. Override `Platform__DatabasePath` for deployment. Configure
 `Platform__TelemetryHost`, `Platform__UdpPort`, and
-`Platform__TelemetryListenAddress`, `Platform__TelemetryQueueCapacity`, and
-`Platform__CollectionIntervalSeconds` through environment variables as needed.
+`Platform__TelemetryListenAddress`, `Platform__TelemetryQueueCapacity`,
+`Platform__TelemetryWorkerCount`, and `Platform__CollectionIntervalSeconds`
+through environment variables as needed.
 Production API hosting must use a trusted HTTPS certificate.
 
 ## Run the agent locally

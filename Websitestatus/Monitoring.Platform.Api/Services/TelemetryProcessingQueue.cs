@@ -1,4 +1,6 @@
 using System.Net;
+using System.Diagnostics.Metrics;
+using System.Runtime.CompilerServices;
 using System.Threading.Channels;
 using Monitoring.Telemetry.Contracts;
 
@@ -8,12 +10,21 @@ namespace Monitoring.Platform.Api.Services;
 public sealed record AcceptedTelemetryMessage(
     TelemetryDatagram Datagram,
     IPEndPoint RemoteEndPoint,
-    DateTimeOffset ReceivedAtUtc);
+    DateTimeOffset ReceivedAtUtc,
+    long EnqueuedTimestamp);
 
 /// <summary>Provides a bounded handoff from the UDP collector to processing workers.</summary>
-public sealed class TelemetryProcessingQueue
+public sealed class TelemetryProcessingQueue : IDisposable
 {
+    private readonly Meter _meter = new("Monitoring.Platform.Api.Telemetry");
     private readonly Channel<AcceptedTelemetryMessage> _channel;
+    private readonly Counter<long> _enqueued;
+    private readonly Counter<long> _enqueueFailures;
+    private readonly Counter<long> _dropped;
+    private readonly Counter<long> _processed;
+    private readonly Histogram<double> _processingLatency;
+    private readonly ObservableGauge<int> _queueDepthGauge;
+    private int _depth;
 
     /// <summary>Creates a queue with the specified maximum capacity.</summary>
     public TelemetryProcessingQueue(int capacity)
@@ -30,11 +41,56 @@ public sealed class TelemetryProcessingQueue
             SingleWriter = true,
             AllowSynchronousContinuations = false
         });
+        _enqueued = _meter.CreateCounter<long>("telemetry.queue.enqueued", "packets");
+        _enqueueFailures = _meter.CreateCounter<long>("telemetry.queue.enqueue_failures", "packets");
+        _dropped = _meter.CreateCounter<long>("telemetry.dropped", "packets");
+        _processed = _meter.CreateCounter<long>("telemetry.processed", "packets");
+        _processingLatency = _meter.CreateHistogram<double>("telemetry.processing_latency", "ms");
+        _queueDepthGauge = _meter.CreateObservableGauge(
+            "telemetry.queue.depth", () => Volatile.Read(ref _depth), "packets");
     }
 
-    /// <summary>Gets the queue reader used by downstream processing workers.</summary>
-    public ChannelReader<AcceptedTelemetryMessage> Reader => _channel.Reader;
+    /// <summary>Gets the current count of queued packets.</summary>
+    public int Depth => Volatile.Read(ref _depth);
 
-    /// <summary>Tries to enqueue a packet without blocking the network receive loop.</summary>
-    public bool TryEnqueue(AcceptedTelemetryMessage message) => _channel.Writer.TryWrite(message);
+    /// <summary>Tries to enqueue a packet without blocking; when full, the new packet is dropped.</summary>
+    public bool TryEnqueue(AcceptedTelemetryMessage message)
+    {
+        Interlocked.Increment(ref _depth);
+        if (_channel.Writer.TryWrite(message))
+        {
+            _enqueued.Add(1);
+            return true;
+        }
+
+        Interlocked.Decrement(ref _depth);
+        _enqueueFailures.Add(1);
+        RecordDropped("queue_full");
+        return false;
+    }
+
+    /// <summary>Reads queued packets and updates the observable queue-depth measurement.</summary>
+    public async IAsyncEnumerable<AcceptedTelemetryMessage> ReadAllAsync(
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        await foreach (AcceptedTelemetryMessage message in _channel.Reader.ReadAllAsync(cancellationToken))
+        {
+            Interlocked.Decrement(ref _depth);
+            yield return message;
+        }
+    }
+
+    /// <summary>Records a rejected packet with a low-cardinality reason tag.</summary>
+    public void RecordDropped(string reason) =>
+        _dropped.Add(1, new KeyValuePair<string, object?>("reason", reason));
+
+    /// <summary>Records a processed packet and its receive-to-processing latency.</summary>
+    public void RecordProcessed(TimeSpan latency)
+    {
+        _processed.Add(1);
+        _processingLatency.Record(latency.TotalMilliseconds);
+    }
+
+    /// <inheritdoc />
+    public void Dispose() => _meter.Dispose();
 }

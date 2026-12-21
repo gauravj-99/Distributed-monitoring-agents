@@ -22,7 +22,7 @@ public sealed class TelemetryUdpCollectorTests
             packet, IPEndPoint.Parse("127.0.0.1:45000"), DateTimeOffset.UtcNow, CancellationToken.None);
 
         Assert.Equal(TelemetryReceiveResult.Accepted, result);
-        AcceptedTelemetryMessage accepted = await fixture.Queue.Reader.ReadAsync();
+        AcceptedTelemetryMessage accepted = await ReadOneAsync(fixture.Queue);
         Assert.Equal(fixture.ServerId, accepted.Datagram.ServerId);
         Assert.Equal("test-session", accepted.Datagram.SessionId);
         Assert.Equal(1, accepted.Datagram.SequenceNumber);
@@ -48,7 +48,7 @@ public sealed class TelemetryUdpCollectorTests
             endpoint,
             CancellationToken.None);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        AcceptedTelemetryMessage accepted = await fixture.Queue.Reader.ReadAsync(timeout.Token);
+        AcceptedTelemetryMessage accepted = await ReadOneAsync(fixture.Queue, timeout.Token);
 
         Assert.Equal(fixture.ServerId, accepted.Datagram.ServerId);
         Assert.Equal(1, accepted.Datagram.SequenceNumber);
@@ -131,7 +131,7 @@ public sealed class TelemetryUdpCollectorTests
         Assert.Equal(TelemetryReceiveResult.Accepted, await fixture.ProcessAsync(fixture.CreatePacket(2), sender));
         Assert.Equal(TelemetryReceiveResult.Replay, await fixture.ProcessAsync(fixture.CreatePacket(2), sender));
         Assert.Equal(TelemetryReceiveResult.Replay, await fixture.ProcessAsync(fixture.CreatePacket(1), sender));
-        Assert.Equal(1, fixture.Queue.Reader.Count);
+        Assert.Equal(1, fixture.Queue.Depth);
     }
 
     [Fact]
@@ -142,7 +142,7 @@ public sealed class TelemetryUdpCollectorTests
 
         Assert.Equal(TelemetryReceiveResult.Accepted, await fixture.ProcessAsync(fixture.CreatePacket(1), sender));
         Assert.Equal(TelemetryReceiveResult.QueueFull, await fixture.ProcessAsync(fixture.CreatePacket(2), sender));
-        Assert.Equal(1, fixture.Queue.Reader.Count);
+        Assert.Equal(1, fixture.Queue.Depth);
     }
 
     [Fact]
@@ -157,6 +157,16 @@ public sealed class TelemetryUdpCollectorTests
         Assert.Equal(
             TelemetryReceiveResult.UnknownServer,
             await fixture.ProcessAsync(packet, IPEndPoint.Parse("127.0.0.1:45000")));
+    }
+
+    private static async Task<AcceptedTelemetryMessage> ReadOneAsync(
+        TelemetryProcessingQueue queue,
+        CancellationToken cancellationToken = default)
+    {
+        await using IAsyncEnumerator<AcceptedTelemetryMessage> reader =
+            queue.ReadAllAsync(cancellationToken).GetAsyncEnumerator();
+        Assert.True(await reader.MoveNextAsync());
+        return reader.Current;
     }
 
     private sealed class CollectorFixture : IAsyncDisposable
@@ -267,6 +277,7 @@ public sealed class TelemetryUdpCollectorTests
         public async ValueTask DisposeAsync()
         {
             await Collector.StopAsync(CancellationToken.None);
+            Queue.Dispose();
             _registry.Dispose();
             if (Directory.Exists(_directory))
             {

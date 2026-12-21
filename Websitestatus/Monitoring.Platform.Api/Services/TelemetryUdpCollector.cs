@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Diagnostics;
 using System.Text.Json;
 using Microsoft.Extensions.Options;
 using Monitoring.Telemetry.Contracts;
@@ -64,9 +65,10 @@ public sealed class TelemetryUdpCollector : BackgroundService
         _logger = logger;
 
         if (!IPAddress.TryParse(_options.TelemetryListenAddress, out _) ||
-            _options.TelemetryQueueCapacity is < 1 or > 100000)
+            _options.TelemetryQueueCapacity is < 1 or > 100000 ||
+            _options.TelemetryWorkerCount is < 1 or > 64)
         {
-            throw new InvalidOperationException("Telemetry listener address or queue capacity is invalid.");
+            throw new InvalidOperationException("Telemetry listener address, queue capacity, or worker count is invalid.");
         }
     }
 
@@ -127,6 +129,7 @@ public sealed class TelemetryUdpCollector : BackgroundService
     {
         if (packetBytes.Length is 0 or > TelemetryDatagramProtocol.MaximumDatagramSizeBytes)
         {
+            _queue.RecordDropped("oversized");
             return TelemetryReceiveResult.Oversized;
         }
 
@@ -137,15 +140,18 @@ public sealed class TelemetryUdpCollector : BackgroundService
         }
         catch (JsonException)
         {
+            _queue.RecordDropped("malformed");
             return TelemetryReceiveResult.Malformed;
         }
         catch (InvalidDataException)
         {
+            _queue.RecordDropped("malformed");
             return TelemetryReceiveResult.Malformed;
         }
 
         if (datagram.ProtocolVersion != TelemetryDatagramProtocol.CurrentProtocolVersion)
         {
+            _queue.RecordDropped("unsupported_version");
             return TelemetryReceiveResult.UnsupportedVersion;
         }
 
@@ -157,6 +163,7 @@ public sealed class TelemetryUdpCollector : BackgroundService
             datagram.Payload is null ||
             !string.Equals(datagram.Payload.ServerId, datagram.ServerId, StringComparison.Ordinal))
         {
+            _queue.RecordDropped("invalid_identity");
             return TelemetryReceiveResult.InvalidIdentity;
         }
 
@@ -165,22 +172,26 @@ public sealed class TelemetryUdpCollector : BackgroundService
             datagram.TimestampUtc != datagram.Payload.CollectedAtUtc ||
             (receivedAtUtc - datagram.TimestampUtc).Duration() > MaximumClockSkew)
         {
+            _queue.RecordDropped("invalid_timestamp");
             return TelemetryReceiveResult.InvalidTimestamp;
         }
 
         string? signingKey = await _registry.GetTelemetrySigningKeyAsync(datagram.ServerId, cancellationToken);
         if (signingKey is null)
         {
+            _queue.RecordDropped("unknown_server");
             return TelemetryReceiveResult.UnknownServer;
         }
 
         if (!TelemetryDatagramProtocol.VerifyAuthenticationTag(datagram, signingKey))
         {
+            _queue.RecordDropped("invalid_authentication");
             return TelemetryReceiveResult.InvalidAuthentication;
         }
 
         if (!HasValidMetrics(datagram.Payload))
         {
+            _queue.RecordDropped("invalid_metrics");
             return TelemetryReceiveResult.InvalidMetrics;
         }
 
@@ -192,15 +203,18 @@ public sealed class TelemetryUdpCollector : BackgroundService
             if (_sequences.TryGetValue(session, out SessionSequence previous) &&
                 datagram.SequenceNumber <= previous.SequenceNumber)
             {
+                _queue.RecordDropped("replay");
                 return TelemetryReceiveResult.Replay;
             }
 
             if (!_sequences.ContainsKey(session) && _sequences.Count >= MaximumTrackedSessions)
             {
+                _queue.RecordDropped("session_capacity");
                 return TelemetryReceiveResult.SessionCapacityExceeded;
             }
 
-            var message = new AcceptedTelemetryMessage(datagram, remoteEndPoint, receivedAtUtc);
+            var message = new AcceptedTelemetryMessage(
+                datagram, remoteEndPoint, receivedAtUtc, Stopwatch.GetTimestamp());
             if (!_queue.TryEnqueue(message))
             {
                 return TelemetryReceiveResult.QueueFull;
