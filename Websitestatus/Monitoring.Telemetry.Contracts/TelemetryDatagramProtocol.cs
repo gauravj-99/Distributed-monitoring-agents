@@ -1,7 +1,8 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
-namespace Websitestatus.Services;
+namespace Monitoring.Telemetry.Contracts;
 
 public sealed record TelemetryDatagram(
     int ProtocolVersion,
@@ -25,17 +26,20 @@ public static class TelemetryDatagramProtocol
     public const int CurrentProtocolVersion = 1;
     public const int MaximumDatagramSizeBytes = 1200;
 
-    private static readonly JsonSerializerOptions JsonOptions = JsonSerializerOptions.Web;
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow
+    };
 
     public static byte[] SerializeAuthenticated(
-        AgentRegistrationResponse configuration,
+        string serverId,
+        string telemetrySigningKey,
         AgentTelemetryEnvelope payload,
         string sessionId,
         long sequenceNumber)
     {
-        ArgumentNullException.ThrowIfNull(configuration);
         ArgumentNullException.ThrowIfNull(payload);
-        if (!string.Equals(configuration.ServerId, payload.ServerId, StringComparison.Ordinal))
+        if (!string.Equals(serverId, payload.ServerId, StringComparison.Ordinal))
         {
             throw new ArgumentException("The telemetry payload server ID does not match its registration.", nameof(payload));
         }
@@ -55,10 +59,10 @@ public static class TelemetryDatagramProtocol
             throw new ArgumentException("The telemetry timestamp must be UTC.", nameof(payload));
         }
 
-        byte[] signingKey = DecodeSigningKey(configuration.TelemetrySigningKey);
+        byte[] signingKey = DecodeSigningKey(telemetrySigningKey);
         var unsigned = new UnsignedTelemetryDatagram(
             CurrentProtocolVersion,
-            configuration.ServerId,
+            serverId,
             sessionId,
             sequenceNumber,
             payload.CollectedAtUtc,
@@ -103,9 +107,26 @@ public static class TelemetryDatagramProtocol
         }
     }
 
+    public static TelemetryDatagram Deserialize(ReadOnlySpan<byte> datagram)
+    {
+        if (datagram.Length is 0 or > MaximumDatagramSizeBytes)
+        {
+            throw new InvalidDataException(
+                $"Telemetry datagram size must be between 1 and {MaximumDatagramSizeBytes} bytes.");
+        }
+
+        return JsonSerializer.Deserialize<TelemetryDatagram>(datagram, JsonOptions)
+            ?? throw new InvalidDataException("Telemetry datagram payload was empty.");
+    }
+
     public static bool VerifyAuthenticationTag(TelemetryDatagram datagram, string telemetrySigningKey)
     {
         ArgumentNullException.ThrowIfNull(datagram);
+        if (string.IsNullOrEmpty(datagram.AuthenticationTag))
+        {
+            return false;
+        }
+
         byte[] suppliedTag;
         try
         {

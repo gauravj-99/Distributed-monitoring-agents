@@ -38,7 +38,23 @@ of all preceding fields using camel-case property names. Datagrams are limited
 to 1200 bytes; an oversized envelope fails explicitly rather than being split
 or silently truncated. UDP has no delivery acknowledgement or retry, so a
 successful local send does not prove that a collector received the datagram.
-The platform API in this solution does not yet include a UDP receiver.
+The platform API receives datagrams on `Platform__TelemetryListenAddress` and
+`Platform__UdpPort`. The default bind address is loopback-only
+(`127.0.0.1`); for remote agents, explicitly set a reachable bind address such
+as `0.0.0.0`, set `Platform__TelemetryHost` to the backend's reachable DNS name
+or IP, and allow the UDP port through the host firewall.
+
+The collector rejects oversized or malformed packets, unsupported protocol
+versions, unknown servers, invalid HMACs, timestamps more than five minutes
+from server time, invalid metric values, and duplicate/out-of-order sequence
+numbers within the running collector process. Replay tracking is in-memory and
+resets when the collector restarts; timestamp validation limits stale packets
+but does not provide durable replay history. Accepted messages enter a bounded
+in-memory channel (`Platform__TelemetryQueueCapacity`, default 1000). The API
+currently has no processing worker consuming that queue; implementing consumers
+and persistence is a later step. Until then the queue eventually fills and new
+packets are dropped with a debug-level rejection log. The queue is not durable:
+pending packets are lost if the API stops.
 
 ## Registration security and lifecycle
 
@@ -94,12 +110,21 @@ dotnet run --project .\Monitoring.Platform.Api\Monitoring.Platform.Api.csproj
 The first command prints the enrollment token once. Provision it to the agent
 through a secure deployment channel and store it in a file accessible only to
 the agent service identity. Do not redirect token output to logs or source
-control. The API's development OpenAPI document is available at
+control. The collector listens on UDP `127.0.0.1:5000` by default. To see
+per-packet acceptance/rejection messages during a local manual test, start the
+API with:
+
+```powershell
+dotnet run --project .\Monitoring.Platform.Api\Monitoring.Platform.Api.csproj -- --Logging:LogLevel:Monitoring.Platform.Api.Services.TelemetryUdpCollector=Debug
+```
+
+The API's development OpenAPI document is available at
 `https://localhost:7443/openapi/v1.json`.
 
 The default SQLite database is `data/agent-registry.db` relative to the API's
 working directory. Override `Platform__DatabasePath` for deployment. Configure
 `Platform__TelemetryHost`, `Platform__UdpPort`, and
+`Platform__TelemetryListenAddress`, `Platform__TelemetryQueueCapacity`, and
 `Platform__CollectionIntervalSeconds` through environment variables as needed.
 Production API hosting must use a trusted HTTPS certificate.
 

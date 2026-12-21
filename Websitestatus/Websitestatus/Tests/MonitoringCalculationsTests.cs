@@ -5,6 +5,7 @@ using System.Net.Http.Json;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
+using Monitoring.Telemetry.Contracts;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Websitestatus;
@@ -124,7 +125,8 @@ public class MonitoringCalculationsTests
             HealthStatus.Good);
 
         Assert.Throws<InvalidDataException>(() =>
-            TelemetryDatagramProtocol.SerializeAuthenticated(configuration, envelope, "session-123", 1));
+            TelemetryDatagramProtocol.SerializeAuthenticated(
+                configuration.ServerId, configuration.TelemetrySigningKey, envelope, "session-123", 1));
     }
 
     [Fact]

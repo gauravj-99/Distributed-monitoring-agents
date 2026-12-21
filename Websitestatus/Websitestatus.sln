@@ -9,6 +9,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Monitoring.Platform.Api", "
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Monitoring.Platform.Api.Tests", "Monitoring.Platform.Api.Tests\Monitoring.Platform.Api.Tests.csproj", "{9EA0CE97-80C4-4C5C-9C87-B77BE9D43A47}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Monitoring.Telemetry.Contracts", "Monitoring.Telemetry.Contracts\Monitoring.Telemetry.Contracts.csproj", "{7329F29E-EE61-474E-A075-B7ED98437054}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -27,6 +29,10 @@ Global
 		{9EA0CE97-80C4-4C5C-9C87-B77BE9D43A47}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{9EA0CE97-80C4-4C5C-9C87-B77BE9D43A47}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{9EA0CE97-80C4-4C5C-9C87-B77BE9D43A47}.Release|Any CPU.Build.0 = Release|Any CPU
+		{7329F29E-EE61-474E-A075-B7ED98437054}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{7329F29E-EE61-474E-A075-B7ED98437054}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{7329F29E-EE61-474E-A075-B7ED98437054}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{7329F29E-EE61-474E-A075-B7ED98437054}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

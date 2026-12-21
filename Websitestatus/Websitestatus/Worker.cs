@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text.Json;
+using Monitoring.Telemetry.Contracts;
 using Websitestatus.Services;
 
 namespace Websitestatus;

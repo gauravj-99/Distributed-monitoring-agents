@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using Monitoring.Telemetry.Contracts;
 
 namespace Websitestatus.Services;
 
@@ -13,7 +14,11 @@ public sealed class TelemetryUdpSender
         CancellationToken cancellationToken)
     {
         byte[] datagram = TelemetryDatagramProtocol.SerializeAuthenticated(
-            configuration, payload, sessionId, sequenceNumber);
+            configuration.ServerId,
+            configuration.TelemetrySigningKey,
+            payload,
+            sessionId,
+            sequenceNumber);
         try
         {
             IPAddress[] addresses = await Dns.GetHostAddressesAsync(

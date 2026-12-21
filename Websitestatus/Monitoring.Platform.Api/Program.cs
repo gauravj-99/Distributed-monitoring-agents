@@ -12,6 +12,11 @@ builder.Services.AddOpenApi();
 builder.Services.AddProblemDetails();
 builder.Services.Configure<PlatformOptions>(builder.Configuration.GetSection("Platform"));
 builder.Services.AddSingleton<IAgentRegistry, SqliteAgentRegistry>();
+builder.Services.AddSingleton(provider =>
+    new TelemetryProcessingQueue(
+        provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<PlatformOptions>>()
+            .Value.TelemetryQueueCapacity));
+builder.Services.AddHostedService<TelemetryUdpCollector>();
 
 var app = builder.Build();
 app.UseExceptionHandler();

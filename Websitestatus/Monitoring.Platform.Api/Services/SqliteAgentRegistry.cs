@@ -190,6 +190,19 @@ public sealed class SqliteAgentRegistry : IAgentRegistry, IDisposable
         return response;
     }
 
+    /// <inheritdoc />
+    public async Task<string?> GetTelemetrySigningKeyAsync(
+        string serverId, CancellationToken cancellationToken)
+    {
+        await using var connection = new SqliteConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = "SELECT 1 FROM Agents WHERE ServerId = $serverId;";
+        command.Parameters.AddWithValue("$serverId", serverId);
+        object? registered = await command.ExecuteScalarAsync(cancellationToken);
+        return registered is null ? null : DeriveTelemetrySigningKey(serverId);
+    }
+
     /// <summary>Clears the credential derivation key from managed memory on shutdown.</summary>
     public void Dispose() => CryptographicOperations.ZeroMemory(_credentialDerivationKey);
 

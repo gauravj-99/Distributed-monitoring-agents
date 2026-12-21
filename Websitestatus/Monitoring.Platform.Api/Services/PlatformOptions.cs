@@ -15,6 +15,12 @@ public sealed class PlatformOptions
     /// <summary>The telemetry receiver UDP port returned to registered agents.</summary>
     public int UdpPort { get; set; } = 5000;
 
+    /// <summary>The local IP address on which the UDP collector listens.</summary>
+    public string TelemetryListenAddress { get; set; } = "127.0.0.1";
+
+    /// <summary>The bounded number of authenticated telemetry packets awaiting processing.</summary>
+    public int TelemetryQueueCapacity { get; set; } = 1000;
+
     /// <summary>The requested agent collection interval in seconds.</summary>
     public int CollectionIntervalSeconds { get; set; } = 5;
 }

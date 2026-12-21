@@ -14,4 +14,7 @@ public interface IAgentRegistry
     /// <summary>Authenticates and creates or updates an agent registration.</summary>
     Task<RegisterAgentResponse?> RegisterAsync(
         RegisterAgentRequest request, string bearerToken, CancellationToken cancellationToken);
+
+    /// <summary>Gets the telemetry signing key for a registered server.</summary>
+    Task<string?> GetTelemetrySigningKeyAsync(string serverId, CancellationToken cancellationToken);
 }

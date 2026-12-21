@@ -242,6 +242,9 @@ public sealed class AgentRegistrationTests
                 : null;
             return Task.FromResult(response);
         }
+
+        public Task<string?> GetTelemetrySigningKeyAsync(string serverId, CancellationToken cancellationToken) =>
+            Task.FromResult<string?>(serverId == "server-test" ? Convert.ToBase64String(new byte[32]) : null);
     }
 
     private sealed class FixedHttpClientFactory(HttpClient client) : IHttpClientFactory

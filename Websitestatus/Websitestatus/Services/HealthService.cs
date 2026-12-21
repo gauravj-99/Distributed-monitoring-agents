@@ -1,12 +1,6 @@
-namespace Websitestatus.Services;
+using Monitoring.Telemetry.Contracts;
 
-public enum HealthStatus
-{
-    Good,
-    Warning,
-    Critical,
-    Unknown
-}
+namespace Websitestatus.Services;
 
 public sealed class HealthService
 {

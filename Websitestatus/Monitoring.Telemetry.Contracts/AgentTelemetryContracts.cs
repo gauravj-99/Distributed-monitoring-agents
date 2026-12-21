@@ -1,4 +1,12 @@
-namespace Websitestatus.Services;
+namespace Monitoring.Telemetry.Contracts;
+
+public enum HealthStatus
+{
+    Good,
+    Warning,
+    Critical,
+    Unknown
+}
 
 public sealed record AgentTelemetryEnvelope(
     string ServerId,
