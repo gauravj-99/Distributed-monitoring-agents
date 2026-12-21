@@ -366,7 +366,23 @@ public sealed class SqliteAgentRegistry : IAgentRegistry, IDisposable
         _options.UdpPort,
         _options.CollectionIntervalSeconds,
         "Registered",
-        credential);
+        credential,
+        DeriveTelemetrySigningKey(serverId));
+
+    private string DeriveTelemetrySigningKey(string serverId)
+    {
+        byte[] context = Encoding.UTF8.GetBytes($"telemetry-signing-key:v1:{serverId}");
+        byte[] signingKey = HMACSHA256.HashData(_credentialDerivationKey, context);
+        try
+        {
+            return Convert.ToBase64String(signingKey);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(context);
+            CryptographicOperations.ZeroMemory(signingKey);
+        }
+    }
 
     private static string HashToken(string token)
     {

@@ -6,7 +6,7 @@ public sealed class PlatformOptions
     /// <summary>The SQLite registry file path.</summary>
     public string DatabasePath { get; set; } = "data/agent-registry.db";
 
-    /// <summary>A Base64-encoded secret key used to derive recoverable enrollment credentials.</summary>
+    /// <summary>A stable Base64-encoded secret key used to derive agent credentials and telemetry signing keys.</summary>
     public string CredentialDerivationKey { get; set; } = string.Empty;
 
     /// <summary>The telemetry receiver host returned to registered agents.</summary>

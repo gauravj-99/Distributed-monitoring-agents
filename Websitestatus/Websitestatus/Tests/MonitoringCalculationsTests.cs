@@ -2,7 +2,9 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Net.Sockets;
 using System.Text;
+using System.Text.Json;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Websitestatus;
@@ -42,7 +44,7 @@ public class MonitoringCalculationsTests
     public void TelemetryEnvelopeCombinesMachineAndCollectorReadingsForOneSample()
     {
         var configuration = new AgentRegistrationResponse(
-            "server-1", "telemetry.example.test", 5000, 5, "Registered", null);
+            "server-1", "telemetry.example.test", 5000, 5, "Registered", null, Convert.ToBase64String(new byte[32]));
         var collectedAt = DateTimeOffset.Parse("2026-12-17T10:00:00Z");
         AgentTelemetryEnvelope envelope = Worker.BuildTelemetryEnvelope(
             configuration,
@@ -65,6 +67,64 @@ public class MonitoringCalculationsTests
         Assert.Equal(1200, envelope.NetworkInterfaces[0].ReceivedBytes);
         Assert.Equal(100, envelope.NetworkInterfaces[0].ReceivedBytesPerSecond);
         Assert.Equal(HealthStatus.Unknown, envelope.OverallHealth);
+    }
+
+    [Fact]
+    public async Task UdpTelemetryPacketContainsRequiredFieldsAndAuthenticatesPayload()
+    {
+        const string signingKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        using var receiver = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        var endpoint = (IPEndPoint)receiver.Client.LocalEndPoint!;
+        var configuration = new AgentRegistrationResponse(
+            "server-1", IPAddress.Loopback.ToString(), endpoint.Port, 5, "Registered", null, signingKey);
+        var envelope = new AgentTelemetryEnvelope(
+            "server-1",
+            DateTimeOffset.UtcNow,
+            new MachineTelemetry("machine", "machine.local", "Linux", "X64", 60),
+            new CpuTelemetry(25, HealthStatus.Good),
+            new MemoryTelemetry(1000, 500, 50, HealthStatus.Good),
+            [new DiskTelemetry("/", 40, HealthStatus.Good)],
+            [new NetworkTelemetry("eth0", 100, 200, 10, 20)],
+            HealthStatus.Good);
+
+        await new TelemetryUdpSender().SendAsync(
+            configuration, envelope, "session-123", 7, CancellationToken.None);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        UdpReceiveResult received = await receiver.ReceiveAsync(timeout.Token);
+        TelemetryDatagram packet = Assert.IsType<TelemetryDatagram>(
+            JsonSerializer.Deserialize<TelemetryDatagram>(received.Buffer, JsonSerializerOptions.Web));
+
+        Assert.True(received.Buffer.Length <= TelemetryDatagramProtocol.MaximumDatagramSizeBytes);
+        Assert.Equal(TelemetryDatagramProtocol.CurrentProtocolVersion, packet.ProtocolVersion);
+        Assert.Equal("server-1", packet.ServerId);
+        Assert.Equal("session-123", packet.SessionId);
+        Assert.Equal(7, packet.SequenceNumber);
+        Assert.Equal(envelope.CollectedAtUtc, packet.TimestampUtc);
+        Assert.True(TelemetryDatagramProtocol.VerifyAuthenticationTag(packet, signingKey));
+        Assert.False(TelemetryDatagramProtocol.VerifyAuthenticationTag(
+            packet with { SequenceNumber = packet.SequenceNumber + 1 }, signingKey));
+        Assert.False(TelemetryDatagramProtocol.VerifyAuthenticationTag(
+            packet with { Payload = packet.Payload with { Cpu = packet.Payload.Cpu with { UsagePercentage = 26 } } },
+            signingKey));
+    }
+
+    [Fact]
+    public void TelemetryProtocolRejectsDatagramsThatExceedTheSizeLimit()
+    {
+        var configuration = new AgentRegistrationResponse(
+            "server-1", "localhost", 5000, 5, "Registered", null, Convert.ToBase64String(new byte[32]));
+        var envelope = new AgentTelemetryEnvelope(
+            "server-1",
+            DateTimeOffset.UtcNow,
+            new MachineTelemetry("machine", "machine.local", "Linux", "X64", 60),
+            new CpuTelemetry(25, HealthStatus.Good),
+            new MemoryTelemetry(1000, 500, 50, HealthStatus.Good),
+            [],
+            [new NetworkTelemetry(new string('n', 1300), 0, 0, null, null)],
+            HealthStatus.Good);
+
+        Assert.Throws<InvalidDataException>(() =>
+            TelemetryDatagramProtocol.SerializeAuthenticated(configuration, envelope, "session-123", 1));
     }
 
     [Fact]
@@ -123,7 +183,9 @@ public class MonitoringCalculationsTests
         }));
         var state = new AgentLocalState(
             "long-lived-agent-credential",
-            new AgentRegistrationResponse("server-1", "telemetry.example.test", 5000, 5, "Registered", null));
+            new AgentRegistrationResponse(
+                "server-1", "telemetry.example.test", 5000, 5, "Registered", null,
+                Convert.ToBase64String(new byte[32])));
 
         try
         {
@@ -170,7 +232,8 @@ public class MonitoringCalculationsTests
             Assert.Equal(new AuthenticationHeaderValue("Bearer", enrollmentToken), request.Headers.Authorization);
             firstBody = await request.Content!.ReadAsStringAsync(cancellationToken);
             return JsonResponse(new AgentRegistrationResponse(
-                "server-1", "telemetry.example.test", 5000, 12, "Registered", agentCredential));
+                "server-1", "telemetry.example.test", 5000, 12, "Registered", agentCredential,
+                Convert.ToBase64String(new byte[32])));
         });
 
         try
@@ -195,7 +258,8 @@ public class MonitoringCalculationsTests
             {
                 Assert.Equal(new AuthenticationHeaderValue("Bearer", agentCredential), request.Headers.Authorization);
                 return Task.FromResult(JsonResponse(new AgentRegistrationResponse(
-                    "server-1", "telemetry.example.test", 5000, 8, "Registered", null)));
+                    "server-1", "telemetry.example.test", 5000, 8, "Registered", null,
+                    Convert.ToBase64String(new byte[32]))));
             });
             var secondService = new AgentRegistrationService(
                 secondFactory,

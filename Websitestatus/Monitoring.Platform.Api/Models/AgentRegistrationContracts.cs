@@ -31,4 +31,5 @@ public sealed record RegisterAgentResponse(
     int CollectionIntervalSeconds,
     string Status,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    string? AgentCredential);
+    string? AgentCredential,
+    string TelemetrySigningKey);

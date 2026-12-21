@@ -30,6 +30,7 @@ builder.Services.AddSingleton<DiskMonitoringService>();
 builder.Services.AddSingleton<NetworkMonitoringService>();
 builder.Services.AddSingleton<MachineMonitoringService>();
 builder.Services.AddSingleton<HealthService>();
+builder.Services.AddSingleton<TelemetryUdpSender>();
 builder.Services.AddSingleton<IAgentCredentialStore, AgentCredentialStore>();
 builder.Services.AddSingleton<AgentRegistrationState>();
 builder.Services.AddSingleton<AgentRegistrationService>();

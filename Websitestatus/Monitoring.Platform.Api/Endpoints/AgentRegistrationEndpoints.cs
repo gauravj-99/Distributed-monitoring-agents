@@ -31,6 +31,7 @@ public static class AgentRegistrationEndpoints
         IAgentRegistry registry,
         CancellationToken cancellationToken)
     {
+        context.Response.Headers.CacheControl = "no-store";
         if (!context.Request.IsHttps)
         {
             return TypedResults.Problem(

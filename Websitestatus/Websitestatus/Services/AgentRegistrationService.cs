@@ -121,5 +121,27 @@ public sealed class AgentRegistrationService(
         {
             throw new InvalidDataException("The registration server returned invalid configuration.");
         }
+
+        byte[] telemetrySigningKey;
+        try
+        {
+            telemetrySigningKey = Convert.FromBase64String(response.TelemetrySigningKey);
+        }
+        catch (FormatException exception)
+        {
+            throw new InvalidDataException("The registration server returned an invalid telemetry signing key.", exception);
+        }
+
+        try
+        {
+            if (telemetrySigningKey.Length != 32)
+            {
+                throw new InvalidDataException("The registration server returned an invalid telemetry signing key.");
+            }
+        }
+        finally
+        {
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(telemetrySigningKey);
+        }
     }
 }

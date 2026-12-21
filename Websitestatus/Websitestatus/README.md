@@ -27,11 +27,18 @@ Core runtime. Both can be published for their server OS and architecture.
 
 At each collection interval, the worker combines machine information and all
 collector readings into one `AgentTelemetryEnvelope`, including a UTC sample
-timestamp and overall health. The envelope is currently written as one
-structured JSON log entry; it is not sent to the backend yet. The backend's
-`collectionIntervalSeconds` response controls the sample interval.
-`telemetryHost` and `udpPort` are returned and persisted for a later telemetry
-transport step.
+timestamp and overall health. It serializes this envelope once as a JSON UDP
+datagram and sends it to the registered `telemetryHost` and `udpPort`.
+`collectionIntervalSeconds` controls the sample interval.
+
+The version 1 datagram contains the server ID, a process-specific session ID,
+an increasing sequence number, UTC timestamp, the combined metric payload, and
+a Base64 HMAC-SHA256 authentication tag. The tag covers the UTF-8 JSON encoding
+of all preceding fields using camel-case property names. Datagrams are limited
+to 1200 bytes; an oversized envelope fails explicitly rather than being split
+or silently truncated. UDP has no delivery acknowledgement or retry, so a
+successful local send does not prove that a collector received the datagram.
+The platform API in this solution does not yet include a UDP receiver.
 
 ## Registration security and lifecycle
 
@@ -45,18 +52,22 @@ in the URL or request body. The API rejects non-HTTPS requests.
    server record, and returns a unique agent credential in that authenticated
    TLS response.
 3. The agent saves its credential using Windows DPAPI or a Linux file readable
-   only by its owner, then deletes the enrollment-token file. On later starts it
-   re-registers with the saved credential.
+   only by its owner, then deletes the enrollment-token file. The API also
+   returns a per-server telemetry signing key over HTTPS; the agent stores it in
+   the same protected state. On later starts it re-registers with its saved
+   credential and receives the same signing key.
 4. The backend stores only a hash of each agent credential. A consumed token can
    recover the same credential for up to 10 minutes if the initial response was
    lost; retries must identify the same machine and hostname.
 
-The backend derives agent credentials with a stable, secret 256-bit key supplied
-through `Platform__CredentialDerivationKey`. Keep this key in a deployment
-secret manager, preserve it across restarts, and never commit or log it. Do not
-put enrollment tokens or agent credentials in application settings, command
-history, or logs. Restrict access to the enrollment-token file; on Linux it must
-have owner-only permissions.
+The backend derives agent credentials and per-server telemetry signing keys
+with a stable, secret 256-bit key supplied through
+`Platform__CredentialDerivationKey`. The telemetry key uses a separate
+purpose-specific derivation and is returned only over authenticated HTTPS. Keep
+the root key in a deployment secret manager, preserve it across restarts, and
+never commit or log it. Do not put enrollment tokens or agent credentials in
+application settings, command history, or logs. Restrict access to the
+enrollment-token file; on Linux it must have owner-only permissions.
 
 ## Run the API locally
 

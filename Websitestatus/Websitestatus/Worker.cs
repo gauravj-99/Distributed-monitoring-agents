@@ -12,10 +12,13 @@ public sealed class Worker(
     NetworkMonitoringService network,
     MachineMonitoringService machine,
     AgentRegistrationState registrationState,
-    HealthService health) : BackgroundService
+    HealthService health,
+    TelemetryUdpSender telemetrySender) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        string sessionId = Guid.NewGuid().ToString("N");
+        long sequenceNumber = 0;
         cpu.StartSampling();
         network.Sample();
         await Task.Delay(TimeSpan.FromSeconds(1), stoppingToken);
@@ -39,9 +42,15 @@ public sealed class Worker(
                 diskReadings,
                 networkReadings,
                 health);
+            sequenceNumber = checked(sequenceNumber + 1);
+            await telemetrySender.SendAsync(
+                configuration, envelope, sessionId, sequenceNumber, stoppingToken);
 
             logger.LogInformation(
-                "Collected telemetry envelope: {TelemetryEnvelope}",
+                "Sent telemetry datagram for server {ServerId}, session {SessionId}, sequence {SequenceNumber}: {TelemetryEnvelope}",
+                configuration.ServerId,
+                sessionId,
+                sequenceNumber,
                 JsonSerializer.Serialize(envelope, JsonSerializerOptions.Web));
             await Task.Delay(TimeSpan.FromSeconds(configuration.CollectionIntervalSeconds), stoppingToken);
         }

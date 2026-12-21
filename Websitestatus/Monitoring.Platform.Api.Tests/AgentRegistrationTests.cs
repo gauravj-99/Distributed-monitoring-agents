@@ -52,6 +52,7 @@ public sealed class AgentRegistrationTests
         authenticatedRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", "valid-test-token");
         using HttpResponseMessage authenticatedResponse = await client.SendAsync(authenticatedRequest);
         Assert.Equal(HttpStatusCode.OK, authenticatedResponse.StatusCode);
+        Assert.Equal("no-store", authenticatedResponse.Headers.CacheControl?.ToString());
         RegisterAgentResponse? response =
             await authenticatedResponse.Content.ReadFromJsonAsync<RegisterAgentResponse>();
         Assert.Equal("server-test", response?.ServerId);
@@ -110,6 +111,7 @@ public sealed class AgentRegistrationTests
                 await credentialStore.LoadAsync(CancellationToken.None));
             Assert.False(File.Exists(tokenPath));
             Assert.Equal(12, state.Current?.CollectionIntervalSeconds);
+            Assert.Equal(32, Convert.FromBase64String(savedState.Configuration.TelemetrySigningKey).Length);
 
             var secondRegistration = new AgentRegistrationService(
                 new FixedHttpClientFactory(client),
@@ -125,6 +127,9 @@ public sealed class AgentRegistrationTests
             Assert.Equal(savedState.AgentCredential, updatedState.AgentCredential);
             Assert.Equal(savedState.Configuration.ServerId, state.Current?.ServerId);
             Assert.Equal(12, state.Current?.CollectionIntervalSeconds);
+            Assert.Equal(
+                savedState.Configuration.TelemetrySigningKey,
+                updatedState.Configuration.TelemetrySigningKey);
         }
         finally
         {
@@ -141,14 +146,15 @@ public sealed class AgentRegistrationTests
     {
         string directory = Path.Combine(Path.GetTempPath(), $"agent-registry-{Guid.NewGuid():N}");
         string databasePath = Path.Combine(directory, "agents.db");
-        using var registry = new SqliteAgentRegistry(Options.Create(new PlatformOptions
+        var registryOptions = Options.Create(new PlatformOptions
         {
             DatabasePath = databasePath,
             CredentialDerivationKey = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)),
             TelemetryHost = "telemetry.example.test",
             UdpPort = 5000,
             CollectionIntervalSeconds = 12
-        }));
+        });
+        using var registry = new SqliteAgentRegistry(registryOptions);
 
         try
         {
@@ -162,11 +168,28 @@ public sealed class AgentRegistrationTests
             Assert.False(string.IsNullOrWhiteSpace(enrolled.AgentCredential));
             Assert.NotEqual(enrollmentToken, enrolled.AgentCredential);
             Assert.Equal(12, enrolled.CollectionIntervalSeconds);
+            Assert.Equal(32, Convert.FromBase64String(enrolled.TelemetrySigningKey).Length);
 
             RegisterAgentResponse retry = Assert.IsType<RegisterAgentResponse>(
                 await registry.RegisterAsync(request, enrollmentToken, CancellationToken.None));
             Assert.Equal(enrolled.ServerId, retry.ServerId);
             Assert.Equal(enrolled.AgentCredential, retry.AgentCredential);
+            Assert.Equal(enrolled.TelemetrySigningKey, retry.TelemetrySigningKey);
+
+            using var restartedRegistry = new SqliteAgentRegistry(Options.Create(new PlatformOptions
+            {
+                DatabasePath = databasePath,
+                CredentialDerivationKey = registryOptions.Value.CredentialDerivationKey,
+                TelemetryHost = "telemetry.example.test",
+                UdpPort = 5000,
+                CollectionIntervalSeconds = 12
+            }));
+            await restartedRegistry.InitializeAsync(CancellationToken.None);
+            RegisterAgentResponse afterRestart = Assert.IsType<RegisterAgentResponse>(
+                await restartedRegistry.RegisterAsync(
+                    request, enrolled.AgentCredential!, CancellationToken.None));
+            Assert.Equal(enrolled.ServerId, afterRestart.ServerId);
+            Assert.Equal(enrolled.TelemetrySigningKey, afterRestart.TelemetrySigningKey);
 
             Assert.Null(await registry.RegisterAsync(
                 CreateRequest() with { MachineName = "DIFFERENT-SERVER" },
@@ -181,6 +204,7 @@ public sealed class AgentRegistrationTests
             Assert.Equal(enrolled.ServerId, updated.ServerId);
             Assert.Null(updated.AgentCredential);
             Assert.Equal("telemetry.example.test", updated.TelemetryHost);
+            Assert.Equal(enrolled.TelemetrySigningKey, updated.TelemetrySigningKey);
 
             Assert.Null(await registry.RegisterAsync(request, "invalid-token", CancellationToken.None));
         }
@@ -212,7 +236,9 @@ public sealed class AgentRegistrationTests
             RegisterAgentRequest request, string bearerToken, CancellationToken cancellationToken)
         {
             RegisterAgentResponse? response = bearerToken == "valid-test-token"
-                ? new RegisterAgentResponse("server-test", "telemetry.test", 5000, 5, "Registered", null)
+                ? new RegisterAgentResponse(
+                    "server-test", "telemetry.test", 5000, 5, "Registered", null,
+                    Convert.ToBase64String(new byte[32]))
                 : null;
             return Task.FromResult(response);
         }

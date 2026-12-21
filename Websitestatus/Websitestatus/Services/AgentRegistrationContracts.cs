@@ -9,7 +9,8 @@ public sealed record AgentRegistrationResponse(
     int UdpPort,
     int CollectionIntervalSeconds,
     string Status,
-    string? AgentCredential);
+    string? AgentCredential,
+    string TelemetrySigningKey);
 
 public sealed record AgentLocalState(
     string AgentCredential,
