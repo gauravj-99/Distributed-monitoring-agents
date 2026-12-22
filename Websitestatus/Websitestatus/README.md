@@ -47,21 +47,47 @@ or IP, and allow the UDP port through the host firewall.
 The collector rejects oversized or malformed packets, unsupported protocol
 versions, unknown servers, invalid HMACs, timestamps more than five minutes
 from server time, invalid metric values, and duplicate/out-of-order sequence
-numbers within the running collector process. Replay tracking is in-memory and
-resets when the collector restarts; timestamp validation limits stale packets
-but does not provide durable replay history. Accepted messages enter a bounded
-in-memory channel (`Platform__TelemetryQueueCapacity`, default 1000), consumed
-by `Platform__TelemetryWorkerCount` concurrent workers (default 2). When the
+numbers within the running collector process. Accepted messages enter a bounded
+in-memory channel (`Platform__TelemetryQueueCapacity`, default 1000). When the
 queue is full, the receive loop never blocks: it drops the newest packet and
-records an enqueue failure and drop. Workers update each server's latest
-in-memory telemetry snapshot. This is not historical persistence; queued and
-snapshot data are lost if the API stops.
+records an enqueue failure and drop.
+
+Processing workers consume messages in batches
+(`Platform__TelemetryBatchSize`, default 100; flush interval
+`Platform__TelemetryBatchFlushIntervalMilliseconds`, default 500 ms). Up to
+`Platform__TelemetryWorkerCount` workers (default 2) consume and process batches
+concurrently. Worker validation trims labels, recomputes memory usage from byte counts, and
+recomputes overall health as the worst reported CPU, memory, or disk status.
+SQLite uses `(server, session, sequence)` for idempotency and persists the
+highest accepted sequence and receive time per session, so replayed or
+out-of-order packets are rejected even after a collector restart without
+rejecting an earlier packet merely because another worker finished first.
+Telemetry and health-transition
+history are retained for 30 days by default
+(`Platform__TelemetryRetentionDays`).
+
+Health changes are stored in SQLite and published as `HealthChanged` events;
+each newly persisted envelope is also published as `TelemetryPersisted`. The
+bounded in-process event channel
+(`Platform__TelemetryEventQueueCapacity`, default 1000) never blocks telemetry
+processing; if downstream consumers fall behind, the newest event is dropped
+and measured. A downstream component can consume events through
+`TelemetryEventPublisher.ReadAllAsync`. The event channel is not durable, and
+there is currently no SignalR, external broker, alert-delivery integration, or
+telemetry-history query endpoint.
+
+The service updates each server's latest in-memory telemetry snapshot after a
+successful commit. History and health transitions survive API restarts; the
+queue, latest snapshot, and unconsumed events do not. Batches are committed
+atomically, while the UDP receive loop performs no telemetry database writes.
 
 The API publishes `telemetry.queue.depth`, `telemetry.queue.enqueued`,
 `telemetry.queue.enqueue_failures`, `telemetry.dropped`, `telemetry.processed`,
 and `telemetry.processing_latency` instruments through the
 `Monitoring.Platform.Api.Telemetry` .NET Meter. Processing latency measures
-elapsed time from enqueue until the worker updates the in-memory snapshot.
+elapsed time from enqueue through batch persistence. Event channel depth,
+published count, and drops are exposed through the
+`Monitoring.Platform.Api.Events` .NET Meter.
 
 ## Registration security and lifecycle
 
@@ -135,8 +161,11 @@ The default SQLite database is `data/agent-registry.db` relative to the API's
 working directory. Override `Platform__DatabasePath` for deployment. Configure
 `Platform__TelemetryHost`, `Platform__UdpPort`, and
 `Platform__TelemetryListenAddress`, `Platform__TelemetryQueueCapacity`,
-`Platform__TelemetryWorkerCount`, and `Platform__CollectionIntervalSeconds`
-through environment variables as needed.
+`Platform__TelemetryWorkerCount`, `Platform__TelemetryBatchSize`,
+`Platform__TelemetryBatchFlushIntervalMilliseconds`,
+`Platform__TelemetryRetentionDays`, `Platform__TelemetryEventQueueCapacity`,
+and `Platform__CollectionIntervalSeconds` through environment variables as
+needed.
 Production API hosting must use a trusted HTTPS certificate.
 
 ## Run the agent locally

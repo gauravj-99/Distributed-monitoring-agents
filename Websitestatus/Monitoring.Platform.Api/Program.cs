@@ -12,10 +12,15 @@ builder.Services.AddOpenApi();
 builder.Services.AddProblemDetails();
 builder.Services.Configure<PlatformOptions>(builder.Configuration.GetSection("Platform"));
 builder.Services.AddSingleton<IAgentRegistry, SqliteAgentRegistry>();
+builder.Services.AddSingleton<ITelemetryStore, SqliteTelemetryStore>();
 builder.Services.AddSingleton(provider =>
     new TelemetryProcessingQueue(
         provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<PlatformOptions>>()
             .Value.TelemetryQueueCapacity));
+builder.Services.AddSingleton(provider =>
+    new TelemetryEventPublisher(
+        provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<PlatformOptions>>()
+            .Value.TelemetryEventQueueCapacity));
 builder.Services.AddSingleton<LatestTelemetryState>();
 builder.Services.AddHostedService<TelemetryProcessingService>();
 builder.Services.AddHostedService<TelemetryUdpCollector>();
@@ -30,5 +35,6 @@ if (app.Environment.IsDevelopment())
 
 app.MapAgentRegistration();
 await app.Services.GetRequiredService<IAgentRegistry>().InitializeAsync(app.Lifetime.ApplicationStopping);
+await app.Services.GetRequiredService<ITelemetryStore>().InitializeAsync(app.Lifetime.ApplicationStopping);
 await app.RunAsync();
 return 0;

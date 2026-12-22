@@ -80,6 +80,59 @@ public sealed class TelemetryProcessingQueue : IDisposable
         }
     }
 
+    /// <summary>Reads a batch, waiting no longer than the flush interval after its first message.</summary>
+    public async ValueTask<IReadOnlyList<AcceptedTelemetryMessage>> ReadBatchAsync(
+        int maximumBatchSize,
+        TimeSpan flushInterval,
+        CancellationToken cancellationToken = default)
+    {
+        if (maximumBatchSize < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maximumBatchSize));
+        }
+
+        if (flushInterval <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(flushInterval));
+        }
+
+        var batch = new List<AcceptedTelemetryMessage>(maximumBatchSize)
+        {
+            await _channel.Reader.ReadAsync(cancellationToken)
+        };
+        Interlocked.Decrement(ref _depth);
+
+        using var flushCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        flushCancellation.CancelAfter(flushInterval);
+        while (batch.Count < maximumBatchSize)
+        {
+            while (batch.Count < maximumBatchSize && _channel.Reader.TryRead(out AcceptedTelemetryMessage? message))
+            {
+                Interlocked.Decrement(ref _depth);
+                batch.Add(message);
+            }
+
+            if (batch.Count == maximumBatchSize)
+            {
+                break;
+            }
+
+            try
+            {
+                if (!await _channel.Reader.WaitToReadAsync(flushCancellation.Token))
+                {
+                    break;
+                }
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                break;
+            }
+        }
+
+        return batch;
+    }
+
     /// <summary>Records a rejected packet with a low-cardinality reason tag.</summary>
     public void RecordDropped(string reason) =>
         _dropped.Add(1, new KeyValuePair<string, object?>("reason", reason));

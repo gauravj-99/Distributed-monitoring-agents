@@ -24,6 +24,18 @@ public sealed class PlatformOptions
     /// <summary>The number of concurrent workers that consume validated telemetry packets.</summary>
     public int TelemetryWorkerCount { get; set; } = 2;
 
+    /// <summary>The maximum number of telemetry records written in one SQLite transaction.</summary>
+    public int TelemetryBatchSize { get; set; } = 100;
+
+    /// <summary>The maximum time in milliseconds to wait for a telemetry batch to fill.</summary>
+    public int TelemetryBatchFlushIntervalMilliseconds { get; set; } = 500;
+
+    /// <summary>The number of days telemetry history and health transitions are retained.</summary>
+    public int TelemetryRetentionDays { get; set; } = 30;
+
+    /// <summary>The maximum number of events waiting for downstream in-process consumers.</summary>
+    public int TelemetryEventQueueCapacity { get; set; } = 1000;
+
     /// <summary>The requested agent collection interval in seconds.</summary>
     public int CollectionIntervalSeconds { get; set; } = 5;
 }
