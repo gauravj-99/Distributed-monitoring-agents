@@ -5,7 +5,8 @@ The solution contains two applications:
 - `Monitoring.Agent`: a .NET 10 Windows/Linux worker that collects machine
   health metrics.
 - `Monitoring.Platform.Api`: a .NET 11 minimal API that authenticates agents
-  and stores server registrations in SQLite.
+  and persists registrations and telemetry. SQL Server is the production
+  provider; SQLite remains available for local development and tests.
 
 The agent requires the .NET 10 runtime. The API requires the .NET 11 ASP.NET
 Core runtime. Both can be published for their server OS and architecture.
@@ -31,13 +32,14 @@ timestamp and overall health. It serializes this envelope once as a JSON UDP
 datagram and sends it to the registered `telemetryHost` and `udpPort`.
 `collectionIntervalSeconds` controls the sample interval.
 
-The version 1 datagram contains the server ID, a process-specific session ID,
+The version 2 datagram contains the server ID, a process-specific session ID,
 an increasing sequence number, UTC timestamp, the combined metric payload, and
-a Base64 HMAC-SHA256 authentication tag. The tag covers the UTF-8 JSON encoding
-of all preceding fields using camel-case property names. Datagrams are limited
-to 1200 bytes; an oversized envelope fails explicitly rather than being split
-or silently truncated. UDP has no delivery acknowledgement or retry, so a
-successful local send does not prove that a collector received the datagram.
+a Base64 HMAC-SHA256 authentication tag. It uses compact JSON property names
+and carries the server ID and timestamp only once. The tag covers the UTF-8
+JSON encoding of all preceding fields. Datagrams are limited to 1200 bytes; an
+oversized envelope fails explicitly rather than being split or silently
+truncated. UDP has no delivery acknowledgement or retry, so a successful local
+send does not prove that a collector received the datagram.
 The platform API receives datagrams on `Platform__TelemetryListenAddress` and
 `Platform__UdpPort`. The default bind address is loopback-only
 (`127.0.0.1`); for remote agents, explicitly set a reachable bind address such
@@ -56,18 +58,17 @@ Processing workers consume messages in batches
 (`Platform__TelemetryBatchSize`, default 100; flush interval
 `Platform__TelemetryBatchFlushIntervalMilliseconds`, default 500 ms). Up to
 `Platform__TelemetryWorkerCount` workers (default 2) consume and process batches
-concurrently. Worker validation trims labels, recomputes memory usage from byte counts, and
-recomputes overall health as the worst reported CPU, memory, or disk status.
-SQLite uses `(server, session, sequence)` for idempotency and persists the
-highest accepted sequence and receive time per session, so replayed or
-out-of-order packets are rejected even after a collector restart without
-rejecting an earlier packet merely because another worker finished first.
-Telemetry and health-transition
-history are retained for 30 days by default
-(`Platform__TelemetryRetentionDays`).
+concurrently. Worker validation trims labels, recomputes memory usage from byte
+counts, and recomputes overall health as the worst reported CPU, memory, or
+disk status. SQL Server uses `(server, session, sequence)` for idempotency and
+persists the highest accepted sequence and receive time per session, so replayed
+or out-of-order packets are rejected after a collector restart. SQL writes are
+transactional and batched; `ServerStatus` is updated once per server per
+processing batch rather than once per packet.
 
-Health changes are stored in SQLite and published as `HealthChanged` events;
-each newly persisted envelope is also published as `TelemetryPersisted`. The
+Health changes are stored by the selected persistence provider and published as
+`HealthChanged` events; each newly persisted envelope is also published as
+`TelemetryPersisted`. The
 bounded in-process event channel
 (`Platform__TelemetryEventQueueCapacity`, default 1000) never blocks telemetry
 processing; if downstream consumers fall behind, the newest event is dropped
@@ -76,10 +77,34 @@ and measured. A downstream component can consume events through
 there is currently no SignalR, external broker, alert-delivery integration, or
 telemetry-history query endpoint.
 
+The SQL Server schema includes `Servers`, `AgentConfigurations`,
+`TelemetryMetrics`, `ServerStatus`, `TelemetrySessionSequences`,
+`HealthTransitions`, `AlertRules`, `Alerts`, and `TelemetryMetricsHourly`.
+Telemetry rows are indexed by `(ServerId, TimestampUtc)` and by timestamp for
+retention cleanup; they have a unique
+`(ServerId, SessionId, SequenceNumber)` constraint. Hourly CPU, memory, and
+disk and network-rate aggregates store min/max/average/count. Disk aggregates
+use the maximum reported volume-usage percentage per sample; network rates sum
+the reported interfaces per sample. Default CPU, memory, and disk
+threshold rules trigger at warning 80% and critical 95%; rule thresholds and
+evaluation windows are configurable in `AlertRules`. A non-zero evaluation
+window triggers only after the metric has remained above threshold across the
+configured window. The initial raw-history retention is 30 days and hourly
+aggregate retention is 365 days; set
+`Platform__TelemetryRetentionDays` and
+`Platform__TelemetryHourlyRetentionDays` to change them. Expired data is pruned
+hourly. No database partitioning is enabled, so the schema works without
+edition-specific SQL Server features.
+At 1,000 agents and a 5-second interval, the raw table receives about 200
+sample rows per second (720,000 per hour, or 17.28 million per day); size and
+retention should be planned against actual serialized envelope size and SQL
+Server capacity.
+
 The service updates each server's latest in-memory telemetry snapshot after a
-successful commit. History and health transitions survive API restarts; the
-queue, latest snapshot, and unconsumed events do not. Batches are committed
-atomically, while the UDP receive loop performs no telemetry database writes.
+successful commit. History, server status, health transitions, alerts, and
+hourly aggregates survive API restarts; the queue, latest snapshot, and
+unconsumed events do not. The UDP receive loop performs no telemetry database
+writes.
 
 The API publishes `telemetry.queue.depth`, `telemetry.queue.enqueued`,
 `telemetry.queue.enqueue_failures`, `telemetry.dropped`, `telemetry.processed`,
@@ -88,6 +113,38 @@ and `telemetry.processing_latency` instruments through the
 elapsed time from enqueue through batch persistence. Event channel depth,
 published count, and drops are exposed through the
 `Monitoring.Platform.Api.Events` .NET Meter.
+
+## SQL Server persistence
+
+The production provider is selected by default (`Platform:DatabaseProvider` is
+`SqlServer`). Provision an empty SQL Server database before starting the API;
+the application creates its tables and indexes on startup but does not create
+the database itself. Supply a protected connection string using a deployment
+secret store or environment configuration:
+
+```powershell
+$env:Platform__SqlServerConnectionString = "<secret-managed SQL Server connection string>"
+```
+
+For a local SQL Server run under the Development environment, also override its
+SQLite default:
+
+```powershell
+$env:Platform__DatabaseProvider = "SqlServer"
+```
+
+The connection string may use Windows integrated authentication or a SQL login.
+Use encryption and validate the SQL Server certificate in production. Never put
+passwords in `appsettings.json`, source control, or command-line arguments.
+The API identity needs permission to create/alter the initial schema and
+read/write the platform tables. The enrollment-token command uses the same
+provider and connection configuration as the API.
+
+For local development, `appsettings.Development.json` selects SQLite
+automatically and uses `Platform__DatabasePath` (default
+`data/agent-registry.db`). Set `Platform__DatabaseProvider=Sqlite` explicitly
+when running outside the Development environment. SQL Server starts with a
+fresh schema; existing SQLite files are left untouched and are not imported.
 
 ## Registration security and lifecycle
 
@@ -157,15 +214,14 @@ to that command to see processing-worker messages as well.
 The API's development OpenAPI document is available at
 `https://localhost:7443/openapi/v1.json`.
 
-The default SQLite database is `data/agent-registry.db` relative to the API's
-working directory. Override `Platform__DatabasePath` for deployment. Configure
-`Platform__TelemetryHost`, `Platform__UdpPort`, and
+Configure `Platform__TelemetryHost`, `Platform__UdpPort`, and
 `Platform__TelemetryListenAddress`, `Platform__TelemetryQueueCapacity`,
 `Platform__TelemetryWorkerCount`, `Platform__TelemetryBatchSize`,
 `Platform__TelemetryBatchFlushIntervalMilliseconds`,
-`Platform__TelemetryRetentionDays`, `Platform__TelemetryEventQueueCapacity`,
+`Platform__TelemetryRetentionDays`, `Platform__TelemetryHourlyRetentionDays`,
+`Platform__TelemetryEventQueueCapacity`,
 and `Platform__CollectionIntervalSeconds` through environment variables as
-needed.
+needed. In SQLite local mode, `Platform__DatabasePath` selects the local file.
 Production API hosting must use a trusted HTTPS certificate.
 
 ## Run the agent locally

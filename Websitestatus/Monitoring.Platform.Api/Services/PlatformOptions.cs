@@ -3,6 +3,12 @@ namespace Monitoring.Platform.Api.Services;
 /// <summary>Server-side enrollment and telemetry configuration.</summary>
 public sealed class PlatformOptions
 {
+    /// <summary>The selected persistence provider: SqlServer or Sqlite.</summary>
+    public string DatabaseProvider { get; set; } = "SqlServer";
+
+    /// <summary>Secret-managed SQL Server connection string; never store credentials in source control.</summary>
+    public string SqlServerConnectionString { get; set; } = string.Empty;
+
     /// <summary>The SQLite registry file path.</summary>
     public string DatabasePath { get; set; } = "data/agent-registry.db";
 
@@ -32,6 +38,9 @@ public sealed class PlatformOptions
 
     /// <summary>The number of days telemetry history and health transitions are retained.</summary>
     public int TelemetryRetentionDays { get; set; } = 30;
+
+    /// <summary>The number of days hourly telemetry aggregates are retained.</summary>
+    public int TelemetryHourlyRetentionDays { get; set; } = 365;
 
     /// <summary>The maximum number of events waiting for downstream in-process consumers.</summary>
     public int TelemetryEventQueueCapacity { get; set; } = 1000;

@@ -4,7 +4,6 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Net.Sockets;
 using System.Text;
-using System.Text.Json;
 using Monitoring.Telemetry.Contracts;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -81,19 +80,26 @@ public class MonitoringCalculationsTests
         var envelope = new AgentTelemetryEnvelope(
             "server-1",
             DateTimeOffset.UtcNow,
-            new MachineTelemetry("machine", "machine.local", "Linux", "X64", 60),
+            new MachineTelemetry(
+                "monitoring-host",
+                "monitoring-host.local",
+                "Microsoft Windows 10.0.26200",
+                "X64",
+                600000),
             new CpuTelemetry(25, HealthStatus.Good),
             new MemoryTelemetry(1000, 500, 50, HealthStatus.Good),
-            [new DiskTelemetry("/", 40, HealthStatus.Good)],
-            [new NetworkTelemetry("eth0", 100, 200, 10, 20)],
+            [
+                new DiskTelemetry("C:\\", 40, HealthStatus.Good),
+                new DiskTelemetry("D:\\", 60, HealthStatus.Good)
+            ],
+            [new NetworkTelemetry("Wi-Fi", long.MaxValue, long.MaxValue, 1234.5, 987.6)],
             HealthStatus.Good);
 
         await new TelemetryUdpSender().SendAsync(
             configuration, envelope, "session-123", 7, CancellationToken.None);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         UdpReceiveResult received = await receiver.ReceiveAsync(timeout.Token);
-        TelemetryDatagram packet = Assert.IsType<TelemetryDatagram>(
-            JsonSerializer.Deserialize<TelemetryDatagram>(received.Buffer, JsonSerializerOptions.Web));
+        TelemetryDatagram packet = TelemetryDatagramProtocol.Deserialize(received.Buffer);
 
         Assert.True(received.Buffer.Length <= TelemetryDatagramProtocol.MaximumDatagramSizeBytes);
         Assert.Equal(TelemetryDatagramProtocol.CurrentProtocolVersion, packet.ProtocolVersion);
@@ -101,6 +107,8 @@ public class MonitoringCalculationsTests
         Assert.Equal("session-123", packet.SessionId);
         Assert.Equal(7, packet.SequenceNumber);
         Assert.Equal(envelope.CollectedAtUtc, packet.TimestampUtc);
+        Assert.Equal(2, packet.Payload.Disks.Count);
+        Assert.Equal(long.MaxValue, packet.Payload.NetworkInterfaces[0].ReceivedBytes);
         Assert.True(TelemetryDatagramProtocol.VerifyAuthenticationTag(packet, signingKey));
         Assert.False(TelemetryDatagramProtocol.VerifyAuthenticationTag(
             packet with { SequenceNumber = packet.SequenceNumber + 1 }, signingKey));
@@ -124,9 +132,12 @@ public class MonitoringCalculationsTests
             [new NetworkTelemetry(new string('n', 1300), 0, 0, null, null)],
             HealthStatus.Good);
 
-        Assert.Throws<InvalidDataException>(() =>
+        InvalidDataException exception = Assert.Throws<InvalidDataException>(() =>
             TelemetryDatagramProtocol.SerializeAuthenticated(
                 configuration.ServerId, configuration.TelemetrySigningKey, envelope, "session-123", 1));
+        Assert.Matches(
+            @"Telemetry datagram size \(\d+ bytes\) exceeds the 1200-byte limit\.",
+            exception.Message);
     }
 
     [Fact]

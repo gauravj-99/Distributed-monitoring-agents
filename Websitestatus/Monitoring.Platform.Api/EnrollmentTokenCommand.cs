@@ -17,7 +17,7 @@ internal static class EnrollmentTokenCommand
 
         var builder = WebApplication.CreateBuilder(Array.Empty<string>());
         builder.Services.Configure<PlatformOptions>(builder.Configuration.GetSection("Platform"));
-        builder.Services.AddSingleton<IAgentRegistry, SqliteAgentRegistry>();
+        builder.Services.AddPlatformPersistence(builder.Configuration);
         await using var application = builder.Build();
         var registry = application.Services.GetRequiredService<IAgentRegistry>();
         await registry.InitializeAsync(CancellationToken.None);

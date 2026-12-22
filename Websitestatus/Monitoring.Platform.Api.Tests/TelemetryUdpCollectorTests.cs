@@ -2,7 +2,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Monitoring.Platform.Api.Models;
@@ -74,10 +74,9 @@ public sealed class TelemetryUdpCollectorTests
                 DateTimeOffset.UtcNow,
                 CancellationToken.None));
 
-        TelemetryDatagram packet = TelemetryDatagramProtocol.Deserialize(fixture.CreatePacket(1));
-        byte[] unsupported = JsonSerializer.SerializeToUtf8Bytes(
-            packet with { ProtocolVersion = TelemetryDatagramProtocol.CurrentProtocolVersion + 1 },
-            JsonSerializerOptions.Web);
+        byte[] unsupported = RewritePacket(
+            fixture.CreatePacket(1),
+            packet => packet["v"] = TelemetryDatagramProtocol.CurrentProtocolVersion + 1);
         Assert.Equal(
             TelemetryReceiveResult.UnsupportedVersion,
             await fixture.Collector.ProcessDatagramAsync(
@@ -94,16 +93,13 @@ public sealed class TelemetryUdpCollectorTests
         IPEndPoint sender = IPEndPoint.Parse("127.0.0.1:45000");
         DateTimeOffset now = DateTimeOffset.UtcNow;
 
-        TelemetryDatagram valid = TelemetryDatagramProtocol.Deserialize(fixture.CreatePacket(1));
-        byte[] tamperedPacket = JsonSerializer.SerializeToUtf8Bytes(
-            valid with { AuthenticationTag = Convert.ToBase64String(new byte[32]) },
-            JsonSerializerOptions.Web);
+        byte[] tamperedPacket = RewritePacket(
+            fixture.CreatePacket(1),
+            packet => packet["h"] = Convert.ToBase64String(new byte[32]));
         Assert.Equal(
             TelemetryReceiveResult.InvalidAuthentication,
             await fixture.Collector.ProcessDatagramAsync(tamperedPacket, sender, now, CancellationToken.None));
-        byte[] missingTag = JsonSerializer.SerializeToUtf8Bytes(
-            valid with { AuthenticationTag = null! },
-            JsonSerializerOptions.Web);
+        byte[] missingTag = RewritePacket(fixture.CreatePacket(1), packet => packet.Remove("h"));
         Assert.Equal(
             TelemetryReceiveResult.InvalidAuthentication,
             await fixture.Collector.ProcessDatagramAsync(missingTag, sender, now, CancellationToken.None));
@@ -167,6 +163,14 @@ public sealed class TelemetryUdpCollectorTests
             queue.ReadAllAsync(cancellationToken).GetAsyncEnumerator();
         Assert.True(await reader.MoveNextAsync());
         return reader.Current;
+    }
+
+    private static byte[] RewritePacket(byte[] packetBytes, Action<JsonObject> rewrite)
+    {
+        JsonObject packet = JsonNode.Parse(packetBytes)?.AsObject()
+            ?? throw new InvalidDataException("The generated telemetry packet was not a JSON object.");
+        rewrite(packet);
+        return Encoding.UTF8.GetBytes(packet.ToJsonString());
     }
 
     private sealed class CollectorFixture : IAsyncDisposable

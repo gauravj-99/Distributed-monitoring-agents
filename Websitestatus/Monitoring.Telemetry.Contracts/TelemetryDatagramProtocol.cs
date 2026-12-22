@@ -13,17 +13,116 @@ public sealed record TelemetryDatagram(
     AgentTelemetryEnvelope Payload,
     string AuthenticationTag);
 
-internal sealed record UnsignedTelemetryDatagram(
-    int ProtocolVersion,
-    string ServerId,
-    string SessionId,
-    long SequenceNumber,
-    DateTimeOffset TimestampUtc,
-    AgentTelemetryEnvelope Payload);
+internal sealed record UnsignedCompactTelemetryDatagram(
+    [property: JsonPropertyName("v")] int ProtocolVersion,
+    [property: JsonPropertyName("i")] string ServerId,
+    [property: JsonPropertyName("s")] string SessionId,
+    [property: JsonPropertyName("q")] long SequenceNumber,
+    [property: JsonPropertyName("t")] DateTimeOffset TimestampUtc,
+    [property: JsonPropertyName("p")] CompactTelemetryPayload Payload);
+
+internal sealed record CompactTelemetryDatagram(
+    [property: JsonPropertyName("v")] int ProtocolVersion,
+    [property: JsonPropertyName("i")] string ServerId,
+    [property: JsonPropertyName("s")] string SessionId,
+    [property: JsonPropertyName("q")] long SequenceNumber,
+    [property: JsonPropertyName("t")] DateTimeOffset TimestampUtc,
+    [property: JsonPropertyName("p")] CompactTelemetryPayload Payload,
+    [property: JsonPropertyName("h")] string AuthenticationTag);
+
+internal sealed record CompactTelemetryPayload(
+    [property: JsonPropertyName("m")] CompactMachineTelemetry Machine,
+    [property: JsonPropertyName("c")] CompactCpuTelemetry Cpu,
+    [property: JsonPropertyName("r")] CompactMemoryTelemetry Memory,
+    [property: JsonPropertyName("d")] IReadOnlyList<CompactDiskTelemetry> Disks,
+    [property: JsonPropertyName("n")] IReadOnlyList<CompactNetworkTelemetry> NetworkInterfaces,
+    [property: JsonPropertyName("o")] HealthStatus OverallHealth)
+{
+    public static CompactTelemetryPayload From(AgentTelemetryEnvelope payload) =>
+        new(
+            new CompactMachineTelemetry(
+                payload.Machine.MachineName,
+                payload.Machine.Hostname,
+                payload.Machine.OperatingSystem,
+                payload.Machine.Architecture,
+                payload.Machine.UptimeSeconds),
+            new CompactCpuTelemetry(payload.Cpu.UsagePercentage, payload.Cpu.Health),
+            new CompactMemoryTelemetry(
+                payload.Memory.TotalBytes,
+                payload.Memory.UsedBytes,
+                payload.Memory.UsagePercentage,
+                payload.Memory.Health),
+            payload.Disks.Select(disk =>
+                new CompactDiskTelemetry(disk.Name, disk.UsagePercentage, disk.Health)).ToArray(),
+            payload.NetworkInterfaces.Select(network =>
+                new CompactNetworkTelemetry(
+                    network.Name,
+                    network.ReceivedBytes,
+                    network.SentBytes,
+                    network.ReceivedBytesPerSecond,
+                    network.SentBytesPerSecond)).ToArray(),
+            payload.OverallHealth);
+
+    public AgentTelemetryEnvelope ToEnvelope(string serverId, DateTimeOffset timestampUtc) =>
+        new(
+            serverId,
+            timestampUtc,
+            new MachineTelemetry(
+                Machine.MachineName,
+                Machine.Hostname,
+                Machine.OperatingSystem,
+                Machine.Architecture,
+                Machine.UptimeSeconds),
+            new CpuTelemetry(Cpu.UsagePercentage, Cpu.Health),
+            new MemoryTelemetry(
+                Memory.TotalBytes,
+                Memory.UsedBytes,
+                Memory.UsagePercentage,
+                Memory.Health),
+            Disks.Select(disk =>
+                new DiskTelemetry(disk.Name, disk.UsagePercentage, disk.Health)).ToArray(),
+            NetworkInterfaces.Select(network =>
+                new NetworkTelemetry(
+                    network.Name,
+                    network.ReceivedBytes,
+                    network.SentBytes,
+                    network.ReceivedBytesPerSecond,
+                    network.SentBytesPerSecond)).ToArray(),
+            OverallHealth);
+}
+
+internal sealed record CompactMachineTelemetry(
+    [property: JsonPropertyName("n")] string MachineName,
+    [property: JsonPropertyName("h")] string Hostname,
+    [property: JsonPropertyName("o")] string OperatingSystem,
+    [property: JsonPropertyName("a")] string Architecture,
+    [property: JsonPropertyName("u")] double UptimeSeconds);
+
+internal sealed record CompactCpuTelemetry(
+    [property: JsonPropertyName("u")] double UsagePercentage,
+    [property: JsonPropertyName("h")] HealthStatus Health);
+
+internal sealed record CompactMemoryTelemetry(
+    [property: JsonPropertyName("t")] ulong TotalBytes,
+    [property: JsonPropertyName("u")] ulong UsedBytes,
+    [property: JsonPropertyName("p")] double UsagePercentage,
+    [property: JsonPropertyName("h")] HealthStatus Health);
+
+internal sealed record CompactDiskTelemetry(
+    [property: JsonPropertyName("n")] string Name,
+    [property: JsonPropertyName("u")] double? UsagePercentage,
+    [property: JsonPropertyName("h")] HealthStatus Health);
+
+internal sealed record CompactNetworkTelemetry(
+    [property: JsonPropertyName("n")] string Name,
+    [property: JsonPropertyName("r")] long ReceivedBytes,
+    [property: JsonPropertyName("s")] long SentBytes,
+    [property: JsonPropertyName("i")] double? ReceivedBytesPerSecond,
+    [property: JsonPropertyName("o")] double? SentBytesPerSecond);
 
 public static class TelemetryDatagramProtocol
 {
-    public const int CurrentProtocolVersion = 1;
+    public const int CurrentProtocolVersion = 2;
     public const int MaximumDatagramSizeBytes = 1200;
 
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
@@ -60,13 +159,13 @@ public static class TelemetryDatagramProtocol
         }
 
         byte[] signingKey = DecodeSigningKey(telemetrySigningKey);
-        var unsigned = new UnsignedTelemetryDatagram(
+        var unsigned = new UnsignedCompactTelemetryDatagram(
             CurrentProtocolVersion,
             serverId,
             sessionId,
             sequenceNumber,
             payload.CollectedAtUtc,
-            payload);
+            CompactTelemetryPayload.From(payload));
         byte[]? unsignedBytes = null;
         byte[]? authenticationTag = null;
         try
@@ -74,7 +173,7 @@ public static class TelemetryDatagramProtocol
             unsignedBytes = JsonSerializer.SerializeToUtf8Bytes(unsigned, JsonOptions);
             authenticationTag = HMACSHA256.HashData(signingKey, unsignedBytes);
             byte[] datagram = JsonSerializer.SerializeToUtf8Bytes(
-                new TelemetryDatagram(
+                new CompactTelemetryDatagram(
                     unsigned.ProtocolVersion,
                     unsigned.ServerId,
                     unsigned.SessionId,
@@ -83,11 +182,12 @@ public static class TelemetryDatagramProtocol
                     unsigned.Payload,
                     Convert.ToBase64String(authenticationTag)),
                 JsonOptions);
+            int datagramSize = datagram.Length;
             if (datagram.Length > MaximumDatagramSizeBytes)
             {
                 CryptographicOperations.ZeroMemory(datagram);
                 throw new InvalidDataException(
-                    $"Telemetry datagram size exceeds the {MaximumDatagramSizeBytes}-byte limit.");
+                    $"Telemetry datagram size ({datagramSize} bytes) exceeds the {MaximumDatagramSizeBytes}-byte limit.");
             }
 
             return datagram;
@@ -115,14 +215,42 @@ public static class TelemetryDatagramProtocol
                 $"Telemetry datagram size must be between 1 and {MaximumDatagramSizeBytes} bytes.");
         }
 
-        return JsonSerializer.Deserialize<TelemetryDatagram>(datagram, JsonOptions)
+        CompactTelemetryDatagram compact = JsonSerializer.Deserialize<CompactTelemetryDatagram>(datagram, JsonOptions)
             ?? throw new InvalidDataException("Telemetry datagram payload was empty.");
+        if (compact.Payload is null ||
+            compact.Payload.Machine is null ||
+            compact.Payload.Cpu is null ||
+            compact.Payload.Memory is null ||
+            compact.Payload.Disks is null ||
+            compact.Payload.Disks.Any(disk => disk is null) ||
+            compact.Payload.NetworkInterfaces is null ||
+            compact.Payload.NetworkInterfaces.Any(network => network is null))
+        {
+            throw new InvalidDataException("Telemetry datagram is missing required metric fields.");
+        }
+
+        return new TelemetryDatagram(
+            compact.ProtocolVersion,
+            compact.ServerId,
+            compact.SessionId,
+            compact.SequenceNumber,
+            compact.TimestampUtc,
+            compact.Payload.ToEnvelope(compact.ServerId, compact.TimestampUtc),
+            compact.AuthenticationTag);
     }
 
     public static bool VerifyAuthenticationTag(TelemetryDatagram datagram, string telemetrySigningKey)
     {
         ArgumentNullException.ThrowIfNull(datagram);
-        if (string.IsNullOrEmpty(datagram.AuthenticationTag))
+        if (string.IsNullOrEmpty(datagram.AuthenticationTag) ||
+            datagram.Payload is null ||
+            datagram.Payload.Machine is null ||
+            datagram.Payload.Cpu is null ||
+            datagram.Payload.Memory is null ||
+            datagram.Payload.Disks is null ||
+            datagram.Payload.Disks.Any(disk => disk is null) ||
+            datagram.Payload.NetworkInterfaces is null ||
+            datagram.Payload.NetworkInterfaces.Any(network => network is null))
         {
             return false;
         }
@@ -149,13 +277,13 @@ public static class TelemetryDatagramProtocol
         try
         {
             signingKey = DecodeSigningKey(telemetrySigningKey);
-            var unsigned = new UnsignedTelemetryDatagram(
+            var unsigned = new UnsignedCompactTelemetryDatagram(
                 datagram.ProtocolVersion,
                 datagram.ServerId,
                 datagram.SessionId,
                 datagram.SequenceNumber,
                 datagram.TimestampUtc,
-                datagram.Payload);
+                CompactTelemetryPayload.From(datagram.Payload));
             unsignedBytes = JsonSerializer.SerializeToUtf8Bytes(unsigned, JsonOptions);
             expectedTag = HMACSHA256.HashData(signingKey, unsignedBytes);
             return CryptographicOperations.FixedTimeEquals(expectedTag, suppliedTag);

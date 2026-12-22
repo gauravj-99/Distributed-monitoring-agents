@@ -11,8 +11,7 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddOpenApi();
 builder.Services.AddProblemDetails();
 builder.Services.Configure<PlatformOptions>(builder.Configuration.GetSection("Platform"));
-builder.Services.AddSingleton<IAgentRegistry, SqliteAgentRegistry>();
-builder.Services.AddSingleton<ITelemetryStore, SqliteTelemetryStore>();
+builder.Services.AddPlatformPersistence(builder.Configuration);
 builder.Services.AddSingleton(provider =>
     new TelemetryProcessingQueue(
         provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<PlatformOptions>>()
