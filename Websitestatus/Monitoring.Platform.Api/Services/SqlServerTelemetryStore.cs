@@ -101,8 +101,15 @@ public sealed class SqlServerTelemetryStore : ITelemetryStore
                     CurrentHealth nvarchar(16) NOT NULL,
                     LastSeenAtUtc datetime2(3) NOT NULL,
                     LastMetricCollectedAtUtc datetime2(3) NOT NULL,
+                    ConnectivityStatus nvarchar(16) NOT NULL
+                        CONSTRAINT DF_ServerStatus_ConnectivityStatus DEFAULT N'Unknown',
                     CONSTRAINT FK_ServerStatus_Servers FOREIGN KEY (ServerId) REFERENCES dbo.Servers(ServerId)
                 );
+            END;
+            IF COL_LENGTH(N'dbo.ServerStatus', N'ConnectivityStatus') IS NULL
+            BEGIN
+                ALTER TABLE dbo.ServerStatus ADD ConnectivityStatus nvarchar(16) NOT NULL
+                    CONSTRAINT DF_ServerStatus_ConnectivityStatus DEFAULT N'Unknown' WITH VALUES;
             END;
             IF OBJECT_ID(N'dbo.HealthTransitions', N'U') IS NULL
             BEGIN
@@ -230,6 +237,81 @@ public sealed class SqlServerTelemetryStore : ITelemetryStore
         Interlocked.Exchange(
             ref _nextCleanupUtcTicks,
             DateTimeOffset.UtcNow.AddHours(1).UtcDateTime.Ticks);
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<ConnectivityStatusChange>> EvaluateConnectivityAsync(
+        DateTimeOffset nowUtc,
+        int suspectedAfterSeconds,
+        int offlineAfterSeconds,
+        CancellationToken cancellationToken)
+    {
+        HeartbeatStatusEvaluator.ValidateThresholds(suspectedAfterSeconds, offlineAfterSeconds);
+        if (nowUtc.Offset != TimeSpan.Zero)
+        {
+            throw new ArgumentException("Heartbeat evaluation time must be UTC.", nameof(nowUtc));
+        }
+
+        var snapshots = new List<ConnectivitySnapshot>();
+        await using var connection = new SqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using (var select = connection.CreateCommand())
+        {
+            select.CommandText = """
+                SELECT ServerId, LastSeenAtUtc, ConnectivityStatus
+                FROM dbo.ServerStatus;
+                """;
+            await using var reader = await select.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                snapshots.Add(new ConnectivitySnapshot(
+                    reader.GetString(0),
+                    DateTime.SpecifyKind(reader.GetDateTime(1), DateTimeKind.Utc),
+                    reader.GetString(2)));
+            }
+        }
+
+        var changes = new List<ConnectivityStatusChange>();
+        foreach (ConnectivitySnapshot snapshot in snapshots)
+        {
+            var lastSeenAtUtc = new DateTimeOffset(snapshot.LastSeenAtUtc);
+            AgentConnectivityStatus previousStatus =
+                Enum.TryParse(snapshot.Status, ignoreCase: false, out AgentConnectivityStatus parsedStatus)
+                    ? parsedStatus
+                    : AgentConnectivityStatus.Unknown;
+            AgentConnectivityStatus currentStatus = HeartbeatStatusEvaluator.Evaluate(
+                nowUtc,
+                lastSeenAtUtc,
+                suspectedAfterSeconds,
+                offlineAfterSeconds);
+            if (currentStatus == previousStatus)
+            {
+                continue;
+            }
+
+            await using var update = connection.CreateCommand();
+            update.CommandText = """
+                UPDATE dbo.ServerStatus
+                SET ConnectivityStatus = @currentStatus
+                WHERE ServerId = @serverId
+                    AND LastSeenAtUtc = @lastSeenAtUtc
+                    AND ConnectivityStatus = @previousStatus;
+                """;
+            update.Parameters.Add("@currentStatus", SqlDbType.NVarChar, 16).Value = currentStatus.ToString();
+            update.Parameters.Add("@serverId", SqlDbType.NVarChar, 64).Value = snapshot.ServerId;
+            update.Parameters.Add("@lastSeenAtUtc", SqlDbType.DateTime2).Value = snapshot.LastSeenAtUtc;
+            update.Parameters.Add("@previousStatus", SqlDbType.NVarChar, 16).Value = snapshot.Status;
+            if (await update.ExecuteNonQueryAsync(cancellationToken) == 1)
+            {
+                changes.Add(new ConnectivityStatusChange(
+                    snapshot.ServerId,
+                    previousStatus,
+                    currentStatus,
+                    lastSeenAtUtc));
+            }
+        }
+
+        return changes;
     }
 
     /// <inheritdoc />
@@ -496,11 +578,15 @@ public sealed class SqlServerTelemetryStore : ITelemetryStore
         await reader.DisposeAsync();
         await using var update = CreateCommand(connection, transaction, """
             UPDATE dbo.ServerStatus SET CurrentHealth = @health,
-                LastSeenAtUtc = @receivedAt, LastMetricCollectedAtUtc = @collectedAt
+                LastSeenAtUtc = CASE
+                    WHEN LastSeenAtUtc < @receivedAt THEN @receivedAt
+                    ELSE LastSeenAtUtc END,
+                LastMetricCollectedAtUtc = @collectedAt
             WHERE ServerId = @serverId;
             IF @@ROWCOUNT = 0
-                INSERT INTO dbo.ServerStatus (ServerId, CurrentHealth, LastSeenAtUtc, LastMetricCollectedAtUtc)
-                VALUES (@serverId, @health, @receivedAt, @collectedAt);
+                INSERT INTO dbo.ServerStatus (
+                    ServerId, CurrentHealth, LastSeenAtUtc, LastMetricCollectedAtUtc, ConnectivityStatus)
+                VALUES (@serverId, @health, @receivedAt, @collectedAt, N'Unknown');
             """);
         update.Parameters.Add("@serverId", SqlDbType.NVarChar, 64).Value = serverId;
         update.Parameters.Add("@health", SqlDbType.NVarChar, 16).Value = current.ToString();
@@ -913,4 +999,5 @@ public sealed class SqlServerTelemetryStore : ITelemetryStore
         double CriticalThreshold,
         int EvaluationWindowSeconds);
     private sealed record ServerStatusUpdate(bool IsLatest, HealthTransition? Transition);
+    private sealed record ConnectivitySnapshot(string ServerId, DateTime LastSeenAtUtc, string Status);
 }

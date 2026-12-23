@@ -77,9 +77,34 @@ and measured. A downstream component can consume events through
 there is currently no SignalR, external broker, alert-delivery integration, or
 telemetry-history query endpoint.
 
+## Heartbeat connectivity
+
+The API evaluates persisted last-seen timestamps every
+`Platform__HeartbeatEvaluationIntervalSeconds` seconds (default 5). A server is
+`Online` while its last valid packet is less than
+`Platform__HeartbeatSuspectedAfterSeconds` seconds old (default 10), `Suspected`
+from that threshold until `Platform__HeartbeatOfflineAfterSeconds` (default
+20), and `Offline` at or beyond the offline threshold. The offline threshold
+must be greater than the suspected threshold. These settings provide room for
+normal network jitter; tune them for the configured agent interval and
+deployment.
+
+Connectivity is separate from metric health (`Good`, `Warning`, `Critical`,
+`Unknown`). `Offline` means the platform has not recently processed a valid
+agent packet; it does not prove that the machine is powered off. Agent and
+collector/network outages are indistinguishable from missing packets, so an
+API/collector outage can make agents appear stale. A restarted agent begins a
+new session and returns to `Online` at the next evaluation after its next valid
+packet. Scheduled maintenance-window suppression is not implemented yet; use
+these states as reachability information, not as a machine-power assertion.
+
 The SQL Server schema includes `Servers`, `AgentConfigurations`,
 `TelemetryMetrics`, `ServerStatus`, `TelemetrySessionSequences`,
 `HealthTransitions`, `AlertRules`, `Alerts`, and `TelemetryMetricsHourly`.
+`ServerStatus.ConnectivityStatus` stores the heartbeat state separately from
+`CurrentHealth`. SQLite stores the equivalent fields in `LatestServerHealth`.
+Inspect the current SQL Server state with
+`SELECT ServerId, CurrentHealth, ConnectivityStatus, LastSeenAtUtc FROM dbo.ServerStatus;`.
 Telemetry rows are indexed by `(ServerId, TimestampUtc)` and by timestamp for
 retention cleanup; they have a unique
 `(ServerId, SessionId, SequenceNumber)` constraint. Hourly CPU, memory, and
@@ -220,8 +245,11 @@ Configure `Platform__TelemetryHost`, `Platform__UdpPort`, and
 `Platform__TelemetryBatchFlushIntervalMilliseconds`,
 `Platform__TelemetryRetentionDays`, `Platform__TelemetryHourlyRetentionDays`,
 `Platform__TelemetryEventQueueCapacity`,
-and `Platform__CollectionIntervalSeconds` through environment variables as
-needed. In SQLite local mode, `Platform__DatabasePath` selects the local file.
+`Platform__CollectionIntervalSeconds`,
+`Platform__HeartbeatSuspectedAfterSeconds`,
+`Platform__HeartbeatOfflineAfterSeconds`, and
+`Platform__HeartbeatEvaluationIntervalSeconds` through environment variables
+as needed. In SQLite local mode, `Platform__DatabasePath` selects the local file.
 Production API hosting must use a trusted HTTPS certificate.
 
 ## Run the agent locally

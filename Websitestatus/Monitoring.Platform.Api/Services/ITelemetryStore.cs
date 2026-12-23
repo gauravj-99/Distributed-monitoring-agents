@@ -12,6 +12,13 @@ public interface ITelemetryStore
     Task<TelemetryPersistenceResult> PersistBatchAsync(
         IReadOnlyList<NormalizedTelemetry> batch,
         CancellationToken cancellationToken);
+
+    /// <summary>Updates persisted heartbeat states and returns any state transitions.</summary>
+    Task<IReadOnlyList<ConnectivityStatusChange>> EvaluateConnectivityAsync(
+        DateTimeOffset nowUtc,
+        int suspectedAfterSeconds,
+        int offlineAfterSeconds,
+        CancellationToken cancellationToken);
 }
 
 /// <summary>A newly stored message and its optional health-state transition.</summary>

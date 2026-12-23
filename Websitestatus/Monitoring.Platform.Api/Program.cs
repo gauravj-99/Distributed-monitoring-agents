@@ -23,6 +23,7 @@ builder.Services.AddSingleton(provider =>
 builder.Services.AddSingleton<LatestTelemetryState>();
 builder.Services.AddHostedService<TelemetryProcessingService>();
 builder.Services.AddHostedService<TelemetryUdpCollector>();
+builder.Services.AddHostedService<HeartbeatDetectionService>();
 
 var app = builder.Build();
 app.UseExceptionHandler();

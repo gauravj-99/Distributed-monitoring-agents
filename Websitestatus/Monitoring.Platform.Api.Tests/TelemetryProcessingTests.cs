@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Net;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Monitoring.Platform.Api.Services;
@@ -106,6 +107,139 @@ public sealed class TelemetryProcessingTests
             [staleSequence], CancellationToken.None);
         Assert.Empty(replay.Persisted);
         Assert.Equal(1, replay.SequenceRejectedCount);
+    }
+
+    [Fact]
+    public async Task HeartbeatStateUsesSilenceThresholdsAndRecoversAfterAgentRestart()
+    {
+        await using var storeFixture = await TelemetryStoreFixture.CreateAsync();
+        DateTimeOffset firstHeartbeat = DateTimeOffset.UtcNow;
+        AgentTelemetryEnvelope firstEnvelope = CreateEnvelope(
+            "server-1", firstHeartbeat, HealthStatus.Good, HealthStatus.Good);
+        NormalizedTelemetry first = TelemetryEnvelopeNormalizer.Normalize(
+            CreateMessage(firstEnvelope, sequenceNumber: 1, sessionId: "before-restart"));
+
+        await storeFixture.Store.PersistBatchAsync([first], CancellationToken.None);
+
+        IReadOnlyList<ConnectivityStatusChange> online =
+            await storeFixture.Store.EvaluateConnectivityAsync(
+                firstHeartbeat.AddSeconds(1), 10, 20, CancellationToken.None);
+        Assert.Collection(online, change =>
+        {
+            Assert.Equal(AgentConnectivityStatus.Unknown, change.PreviousStatus);
+            Assert.Equal(AgentConnectivityStatus.Online, change.CurrentStatus);
+        });
+
+        IReadOnlyList<ConnectivityStatusChange> suspected =
+            await storeFixture.Store.EvaluateConnectivityAsync(
+                firstHeartbeat.AddSeconds(10), 10, 20, CancellationToken.None);
+        Assert.Collection(suspected, change =>
+        {
+            Assert.Equal(AgentConnectivityStatus.Online, change.PreviousStatus);
+            Assert.Equal(AgentConnectivityStatus.Suspected, change.CurrentStatus);
+        });
+
+        IReadOnlyList<ConnectivityStatusChange> offline =
+            await storeFixture.Store.EvaluateConnectivityAsync(
+                firstHeartbeat.AddSeconds(20), 10, 20, CancellationToken.None);
+        Assert.Collection(offline, change =>
+        {
+            Assert.Equal(AgentConnectivityStatus.Suspected, change.PreviousStatus);
+            Assert.Equal(AgentConnectivityStatus.Offline, change.CurrentStatus);
+        });
+
+        DateTimeOffset restartedAt = firstHeartbeat.AddSeconds(21);
+        AgentTelemetryEnvelope restartedEnvelope = CreateEnvelope(
+            "server-1", restartedAt, HealthStatus.Good, HealthStatus.Good);
+        NormalizedTelemetry restarted = TelemetryEnvelopeNormalizer.Normalize(
+            CreateMessage(restartedEnvelope, sequenceNumber: 1, sessionId: "after-restart"));
+        await storeFixture.Store.PersistBatchAsync([restarted], CancellationToken.None);
+
+        IReadOnlyList<ConnectivityStatusChange> recovered =
+            await storeFixture.Store.EvaluateConnectivityAsync(
+                restartedAt.AddSeconds(1), 10, 20, CancellationToken.None);
+        Assert.Collection(recovered, change =>
+        {
+            Assert.Equal(AgentConnectivityStatus.Offline, change.PreviousStatus);
+            Assert.Equal(AgentConnectivityStatus.Online, change.CurrentStatus);
+        });
+
+        await using var connection = new SqliteConnection(
+            new SqliteConnectionStringBuilder
+            {
+                DataSource = storeFixture.DatabasePath,
+                Pooling = false
+            }.ToString());
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT Health, ConnectivityStatus
+            FROM LatestServerHealth
+            WHERE ServerId = 'server-1';
+            """;
+        await using var reader = await command.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync());
+        Assert.Equal(HealthStatus.Good.ToString(), reader.GetString(0));
+        Assert.Equal(AgentConnectivityStatus.Online.ToString(), reader.GetString(1));
+    }
+
+    [Fact]
+    public async Task StoreMigratesExistingSqliteHealthRowsForHeartbeatTracking()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), $"telemetry-migration-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        string databasePath = Path.Combine(directory, "platform.db");
+        DateTimeOffset collectedAt = DateTimeOffset.UtcNow;
+        try
+        {
+            await using (var connection = new SqliteConnection(
+                             new SqliteConnectionStringBuilder
+                             {
+                                 DataSource = databasePath,
+                                 Pooling = false
+                             }.ToString()))
+            {
+                await connection.OpenAsync();
+                await using var command = connection.CreateCommand();
+                command.CommandText = """
+                    CREATE TABLE LatestServerHealth (
+                        ServerId TEXT PRIMARY KEY,
+                        Health TEXT NOT NULL,
+                        CollectedAtUnixMilliseconds INTEGER NOT NULL
+                    );
+                    INSERT INTO LatestServerHealth (
+                        ServerId, Health, CollectedAtUnixMilliseconds)
+                    VALUES ('server-legacy', 'Good', $collectedAt);
+                    """;
+                command.Parameters.AddWithValue(
+                    "$collectedAt", collectedAt.ToUnixTimeMilliseconds());
+                await command.ExecuteNonQueryAsync();
+            }
+
+            using var store = new SqliteTelemetryStore(Options.Create(new PlatformOptions
+            {
+                DatabasePath = databasePath,
+                TelemetryRetentionDays = 30
+            }));
+            await store.InitializeAsync(CancellationToken.None);
+
+            IReadOnlyList<ConnectivityStatusChange> changes = await store.EvaluateConnectivityAsync(
+                collectedAt.AddSeconds(25), 10, 20, CancellationToken.None);
+
+            Assert.Collection(changes, change =>
+            {
+                Assert.Equal("server-legacy", change.ServerId);
+                Assert.Equal(AgentConnectivityStatus.Unknown, change.PreviousStatus);
+                Assert.Equal(AgentConnectivityStatus.Offline, change.CurrentStatus);
+            });
+        }
+        finally
+        {
+            if (Directory.Exists(directory))
+            {
+                Directory.Delete(directory, recursive: true);
+            }
+        }
     }
 
     [Fact]

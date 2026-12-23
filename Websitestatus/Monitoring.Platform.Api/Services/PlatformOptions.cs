@@ -47,4 +47,13 @@ public sealed class PlatformOptions
 
     /// <summary>The requested agent collection interval in seconds.</summary>
     public int CollectionIntervalSeconds { get; set; } = 5;
+
+    /// <summary>Seconds without a valid heartbeat before connectivity becomes Suspected.</summary>
+    public int HeartbeatSuspectedAfterSeconds { get; set; } = 10;
+
+    /// <summary>Seconds without a valid heartbeat before connectivity becomes Offline.</summary>
+    public int HeartbeatOfflineAfterSeconds { get; set; } = 20;
+
+    /// <summary>Seconds between persisted heartbeat-state evaluations.</summary>
+    public int HeartbeatEvaluationIntervalSeconds { get; set; } = 5;
 }

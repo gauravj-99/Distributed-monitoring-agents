@@ -60,7 +60,9 @@ public sealed class SqliteTelemetryStore : ITelemetryStore, IDisposable
             CREATE TABLE IF NOT EXISTS LatestServerHealth (
                 ServerId TEXT PRIMARY KEY,
                 Health TEXT NOT NULL,
-                CollectedAtUnixMilliseconds INTEGER NOT NULL
+                CollectedAtUnixMilliseconds INTEGER NOT NULL,
+                ConnectivityStatus TEXT NOT NULL DEFAULT 'Unknown',
+                LastSeenAtUnixMilliseconds INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS HealthTransitions (
                 TransitionId INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -80,8 +82,49 @@ public sealed class SqliteTelemetryStore : ITelemetryStore, IDisposable
             );
             """;
         await command.ExecuteNonQueryAsync(cancellationToken);
+        await EnsureConnectivityColumnsAsync(connection, cancellationToken);
         await DeleteExpiredRowsAsync(connection, null, cancellationToken);
         _nextCleanupUtc = DateTimeOffset.UtcNow.AddHours(1);
+    }
+
+    private static async Task EnsureConnectivityColumnsAsync(
+        SqliteConnection connection,
+        CancellationToken cancellationToken)
+    {
+        var columns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        await using (var inspect = connection.CreateCommand())
+        {
+            inspect.CommandText = "PRAGMA table_info(LatestServerHealth);";
+            await using var reader = await inspect.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                columns.Add(reader.GetString(1));
+            }
+        }
+
+        if (!columns.Contains("ConnectivityStatus"))
+        {
+            await using var addStatus = connection.CreateCommand();
+            addStatus.CommandText =
+                "ALTER TABLE LatestServerHealth ADD COLUMN ConnectivityStatus TEXT NOT NULL DEFAULT 'Unknown';";
+            await addStatus.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        if (!columns.Contains("LastSeenAtUnixMilliseconds"))
+        {
+            await using var addLastSeen = connection.CreateCommand();
+            addLastSeen.CommandText =
+                "ALTER TABLE LatestServerHealth ADD COLUMN LastSeenAtUnixMilliseconds INTEGER NOT NULL DEFAULT 0;";
+            await addLastSeen.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        await using var backfill = connection.CreateCommand();
+        backfill.CommandText = """
+            UPDATE LatestServerHealth
+            SET LastSeenAtUnixMilliseconds = CollectedAtUnixMilliseconds
+            WHERE LastSeenAtUnixMilliseconds = 0;
+            """;
+        await backfill.ExecuteNonQueryAsync(cancellationToken);
     }
 
     /// <inheritdoc />
@@ -147,6 +190,94 @@ public sealed class SqliteTelemetryStore : ITelemetryStore, IDisposable
 
             await transaction.CommitAsync(cancellationToken);
             return new TelemetryPersistenceResult(persisted, duplicateCount, sequenceRejectedCount);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<ConnectivityStatusChange>> EvaluateConnectivityAsync(
+        DateTimeOffset nowUtc,
+        int suspectedAfterSeconds,
+        int offlineAfterSeconds,
+        CancellationToken cancellationToken)
+    {
+        HeartbeatStatusEvaluator.ValidateThresholds(suspectedAfterSeconds, offlineAfterSeconds);
+        if (nowUtc.Offset != TimeSpan.Zero)
+        {
+            throw new ArgumentException("Heartbeat evaluation time must be UTC.", nameof(nowUtc));
+        }
+
+        await _writeLock.WaitAsync(cancellationToken);
+        try
+        {
+            await using var connection = new SqliteConnection(_connectionString);
+            await connection.OpenAsync(cancellationToken);
+            using SqliteTransaction transaction = connection.BeginTransaction();
+            var statuses = new List<ConnectivitySnapshot>();
+            await using (var select = connection.CreateCommand())
+            {
+                select.Transaction = transaction;
+                select.CommandText = """
+                    SELECT ServerId, LastSeenAtUnixMilliseconds, ConnectivityStatus
+                    FROM LatestServerHealth;
+                    """;
+                await using var reader = await select.ExecuteReaderAsync(cancellationToken);
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    statuses.Add(new ConnectivitySnapshot(
+                        reader.GetString(0),
+                        reader.GetInt64(1),
+                        reader.GetString(2)));
+                }
+            }
+
+            var changes = new List<ConnectivityStatusChange>();
+            foreach (ConnectivitySnapshot snapshot in statuses)
+            {
+                DateTimeOffset lastSeenAtUtc =
+                    DateTimeOffset.FromUnixTimeMilliseconds(snapshot.LastSeenAtUnixMilliseconds);
+                AgentConnectivityStatus previousStatus =
+                    Enum.TryParse(snapshot.Status, ignoreCase: false, out AgentConnectivityStatus parsedStatus)
+                        ? parsedStatus
+                        : AgentConnectivityStatus.Unknown;
+                AgentConnectivityStatus currentStatus = HeartbeatStatusEvaluator.Evaluate(
+                    nowUtc,
+                    lastSeenAtUtc,
+                    suspectedAfterSeconds,
+                    offlineAfterSeconds);
+                if (currentStatus == previousStatus)
+                {
+                    continue;
+                }
+
+                await using var update = connection.CreateCommand();
+                update.Transaction = transaction;
+                update.CommandText = """
+                    UPDATE LatestServerHealth
+                    SET ConnectivityStatus = $currentStatus
+                    WHERE ServerId = $serverId
+                        AND LastSeenAtUnixMilliseconds = $lastSeen
+                        AND ConnectivityStatus = $previousStatus;
+                    """;
+                update.Parameters.AddWithValue("$currentStatus", currentStatus.ToString());
+                update.Parameters.AddWithValue("$serverId", snapshot.ServerId);
+                update.Parameters.AddWithValue("$lastSeen", snapshot.LastSeenAtUnixMilliseconds);
+                update.Parameters.AddWithValue("$previousStatus", snapshot.Status);
+                if (await update.ExecuteNonQueryAsync(cancellationToken) == 1)
+                {
+                    changes.Add(new ConnectivityStatusChange(
+                        snapshot.ServerId,
+                        previousStatus,
+                        currentStatus,
+                        lastSeenAtUtc));
+                }
+            }
+
+            await transaction.CommitAsync(cancellationToken);
+            return changes;
         }
         finally
         {
@@ -260,6 +391,7 @@ public sealed class SqliteTelemetryStore : ITelemetryStore, IDisposable
     {
         string serverId = telemetry.Envelope.ServerId;
         long collectedAt = telemetry.Envelope.CollectedAtUtc.ToUnixTimeMilliseconds();
+        long lastSeenAt = telemetry.Source.ReceivedAtUtc.ToUnixTimeMilliseconds();
         HealthStatus currentHealth = telemetry.Envelope.OverallHealth;
         await using var select = connection.CreateCommand();
         select.Transaction = transaction;
@@ -278,6 +410,9 @@ public sealed class SqliteTelemetryStore : ITelemetryStore, IDisposable
             previousHealth = Enum.Parse<HealthStatus>(reader.GetString(0), ignoreCase: false);
             if (collectedAt <= reader.GetInt64(1))
             {
+                await reader.DisposeAsync();
+                await TouchConnectivityAsync(
+                    connection, transaction, serverId, lastSeenAt, cancellationToken);
                 return null;
             }
         }
@@ -286,15 +421,22 @@ public sealed class SqliteTelemetryStore : ITelemetryStore, IDisposable
         await using var update = connection.CreateCommand();
         update.Transaction = transaction;
         update.CommandText = """
-            INSERT INTO LatestServerHealth (ServerId, Health, CollectedAtUnixMilliseconds)
-            VALUES ($serverId, $health, $collectedAt)
+            INSERT INTO LatestServerHealth (
+                ServerId, Health, CollectedAtUnixMilliseconds,
+                ConnectivityStatus, LastSeenAtUnixMilliseconds)
+            VALUES ($serverId, $health, $collectedAt, 'Unknown', $lastSeenAt)
             ON CONFLICT (ServerId) DO UPDATE SET
                 Health = excluded.Health,
-                CollectedAtUnixMilliseconds = excluded.CollectedAtUnixMilliseconds;
+                CollectedAtUnixMilliseconds = excluded.CollectedAtUnixMilliseconds,
+                LastSeenAtUnixMilliseconds = CASE
+                    WHEN LatestServerHealth.LastSeenAtUnixMilliseconds < excluded.LastSeenAtUnixMilliseconds
+                    THEN excluded.LastSeenAtUnixMilliseconds
+                    ELSE LatestServerHealth.LastSeenAtUnixMilliseconds END;
             """;
         update.Parameters.AddWithValue("$serverId", serverId);
         update.Parameters.AddWithValue("$health", currentHealth.ToString());
         update.Parameters.AddWithValue("$collectedAt", collectedAt);
+        update.Parameters.AddWithValue("$lastSeenAt", lastSeenAt);
         await update.ExecuteNonQueryAsync(cancellationToken);
 
         if ((hasPrevious && previousHealth == currentHealth) ||
@@ -319,6 +461,27 @@ public sealed class SqliteTelemetryStore : ITelemetryStore, IDisposable
         return transition;
     }
 
+    private static async Task TouchConnectivityAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        string serverId,
+        long lastSeenAt,
+        CancellationToken cancellationToken)
+    {
+        await using var update = connection.CreateCommand();
+        update.Transaction = transaction;
+        update.CommandText = """
+            UPDATE LatestServerHealth SET
+                LastSeenAtUnixMilliseconds = CASE
+                    WHEN LastSeenAtUnixMilliseconds < $lastSeenAt THEN $lastSeenAt
+                    ELSE LastSeenAtUnixMilliseconds END
+            WHERE ServerId = $serverId;
+            """;
+        update.Parameters.AddWithValue("$serverId", serverId);
+        update.Parameters.AddWithValue("$lastSeenAt", lastSeenAt);
+        await update.ExecuteNonQueryAsync(cancellationToken);
+    }
+
     private async Task DeleteExpiredRowsAsync(
         SqliteConnection connection,
         SqliteTransaction? transaction,
@@ -337,4 +500,5 @@ public sealed class SqliteTelemetryStore : ITelemetryStore, IDisposable
     }
 
     private sealed record SessionSequenceState(long LastSequenceNumber, long LastSeenAtUtcTicks);
+    private sealed record ConnectivitySnapshot(string ServerId, long LastSeenAtUnixMilliseconds, string Status);
 }
