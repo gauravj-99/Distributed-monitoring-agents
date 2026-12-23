@@ -33,6 +33,9 @@ public sealed record AlertRuleUpdate(
     int RequiredConsecutiveSamples,
     bool Enabled);
 
+/// <summary>Result of creating or replacing an alert rule configuration.</summary>
+public sealed record AlertRuleUpsertResult(AlertRuleConfiguration Rule, bool Created);
+
 /// <summary>Provides alert configuration, history, and acknowledgment operations.</summary>
 public interface IAlertManagementStore
 {
@@ -45,11 +48,28 @@ public interface IAlertManagementStore
         AlertRuleUpdate update,
         CancellationToken cancellationToken);
 
+    /// <summary>Creates a rule or replaces the configuration of a rule with the same name.</summary>
+    Task<AlertRuleUpsertResult> UpsertAlertRuleAsync(
+        string ruleName,
+        string metricName,
+        AlertRuleUpdate update,
+        CancellationToken cancellationToken);
+
     /// <summary>Returns alert records in reverse chronological order.</summary>
     Task<IReadOnlyList<AlertHistoryItem>> GetAlertHistoryAsync(
         string? status,
         string? serverId,
         int limit,
+        CancellationToken cancellationToken);
+
+    /// <summary>Returns a filtered page of alert records in reverse chronological order.</summary>
+    Task<PagedResponse<AlertHistoryItem>> GetAlertHistoryPageAsync(
+        string? status,
+        string? serverId,
+        DateTimeOffset? fromUtc,
+        DateTimeOffset? toUtc,
+        int page,
+        int pageSize,
         CancellationToken cancellationToken);
 
     /// <summary>Acknowledges an open alert; acknowledged alerts remain active until resolved.</summary>

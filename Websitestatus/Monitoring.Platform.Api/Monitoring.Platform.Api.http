@@ -1,0 +1,84 @@
+@baseUrl = https://localhost:7443
+@managementKey = replace-with-local-management-key
+@serverId = replace-with-server-id
+@alertId = 1
+
+### Public readiness check
+GET {{baseUrl}}/api/v1/health
+
+### Register an agent (use a locally provisioned enrollment token)
+POST {{baseUrl}}/api/v1/agents/register
+Authorization: Bearer replace-with-local-enrollment-token
+Content-Type: application/json
+
+{
+  "machineName": "monitoring-test",
+  "hostname": "monitoring-test.local",
+  "operatingSystem": "Windows Server",
+  "agentVersion": "1.0.0"
+}
+
+### List servers with filters and pagination
+GET {{baseUrl}}/api/v1/servers?search=monitoring&page=1&pageSize=50&connectivityStatus=Online&currentHealth=Good
+X-Management-Key: {{managementKey}}
+
+### Get a registered server and its latest sample
+GET {{baseUrl}}/api/v1/servers/{{serverId}}
+X-Management-Key: {{managementKey}}
+
+### Get the latest persisted sample
+GET {{baseUrl}}/api/v1/metrics/{{serverId}}/latest
+X-Management-Key: {{managementKey}}
+
+### Get filtered telemetry history
+GET {{baseUrl}}/api/v1/metrics/{{serverId}}/history?page=1&pageSize=50&fromUtc=2026-01-01T00:00:00Z&toUtc=2027-01-01T00:00:00Z
+X-Management-Key: {{managementKey}}
+
+### Get filtered, paginated alert history
+GET {{baseUrl}}/api/v1/alerts?status=Open&serverId={{serverId}}&page=1&pageSize=50
+X-Management-Key: {{managementKey}}
+
+### Get alert rules
+GET {{baseUrl}}/api/v1/alerts/rules
+X-Management-Key: {{managementKey}}
+
+### Create or replace an alert rule (201 when created, 200 when replaced)
+POST {{baseUrl}}/api/v1/alerts/rules
+X-Management-Key: {{managementKey}}
+Content-Type: application/json
+
+{
+  "ruleName": "cpu-warning",
+  "metricName": "cpu",
+  "warningThreshold": 80,
+  "criticalThreshold": 95,
+  "evaluationWindowSeconds": 15,
+  "requiredConsecutiveSamples": 3,
+  "enabled": true
+}
+
+### Update an existing alert rule
+PUT {{baseUrl}}/api/v1/alerts/rules/cpu-warning
+X-Management-Key: {{managementKey}}
+Content-Type: application/json
+
+{
+  "warningThreshold": 80,
+  "criticalThreshold": 95,
+  "evaluationWindowSeconds": 15,
+  "requiredConsecutiveSamples": 3,
+  "enabled": true
+}
+
+### Acknowledge an open alert
+POST {{baseUrl}}/api/v1/alerts/{{alertId}}/acknowledge
+X-Management-Key: {{managementKey}}
+Content-Type: application/json
+
+{
+  "acknowledgedBy": "operator"
+}
+
+### Invalid server ID (expected 404)
+GET {{baseUrl}}/api/v1/servers/not-a-real-server
+X-Management-Key: {{managementKey}}

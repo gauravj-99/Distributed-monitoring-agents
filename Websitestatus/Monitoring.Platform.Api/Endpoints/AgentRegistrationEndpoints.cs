@@ -22,6 +22,15 @@ public static class AgentRegistrationEndpoints
             .Produces<RegisterAgentResponse>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status400BadRequest)
             .ProducesProblem(StatusCodes.Status401Unauthorized);
+        app.MapPost("/api/v1/agents/register", RegisterAsync)
+            .WithName("RegisterAgentV1")
+            .WithSummary("Register or update an agent")
+            .WithDescription(
+                "Consumes a one-time enrollment token or authenticates an existing agent over HTTPS, " +
+                "then returns its server identity and collection configuration.")
+            .Produces<RegisterAgentResponse>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status401Unauthorized);
         return app;
     }
 

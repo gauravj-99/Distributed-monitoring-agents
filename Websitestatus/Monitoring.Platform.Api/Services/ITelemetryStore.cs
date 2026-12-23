@@ -3,7 +3,7 @@ using Monitoring.Telemetry.Contracts;
 namespace Monitoring.Platform.Api.Services;
 
 /// <summary>Stores normalized telemetry and health transitions in batches.</summary>
-public interface ITelemetryStore
+public interface ITelemetryStore : IPlatformReadStore
 {
     /// <summary>Creates the telemetry schema and removes expired records.</summary>
     Task InitializeAsync(CancellationToken cancellationToken);

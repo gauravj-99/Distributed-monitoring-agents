@@ -119,11 +119,17 @@ telemetry resumes. Alert evaluation is persisted with the telemetry transaction
 for metric rules; heartbeat alerts are updated when connectivity state changes.
 Notifications and delivery retries are not implemented.
 
-Alert-management endpoints require HTTPS and the configured
+## HTTP API
+
+The versioned API uses the `/api/v1` prefix. Existing `/api` registration and
+alert-management routes remain available for compatibility. Server, telemetry,
+alert, and rule-management endpoints require HTTPS and the configured
 `Platform__ManagementApiKey` sent in an `X-Management-Key` header. If no key is
-configured, these endpoints return `503`; registration and telemetry continue
-to work. Supply the key through a secret manager or environment configuration,
-not source-controlled settings:
+configured, these endpoints return `503`; an invalid or missing key returns
+`401`. Registration uses its bearer credential instead. Health checks are
+public and return `503` if the configured persistence database cannot be
+reached. Supply the management key through a secret manager or environment
+configuration, not source-controlled settings:
 
 ```powershell
 $keyBytes = New-Object byte[] 32
@@ -133,9 +139,41 @@ $env:Platform__ManagementApiKey = [Convert]::ToBase64String($keyBytes)
 $rng.Dispose()
 ```
 
-Configure the key in the API process environment before starting the API. The
-key can be used to list/update rules and inspect, acknowledge, or filter alert
-history:
+Configure the key in the API process environment before starting the API.
+List endpoints accept `page` (default 1) and `pageSize` (default 50, maximum
+200) and return `items`, `page`, `pageSize`, `totalCount`, and `hasNextPage`.
+Server listing supports `search`, `connectivityStatus`, and `currentHealth`.
+Telemetry and alert history support UTC `fromUtc` and `toUtc` filters. Invalid
+filters and pagination return Problem Details with `400`.
+
+The main v1 routes are:
+
+| Method | Route | Purpose |
+|---|---|---|
+| POST | `/api/v1/agents/register` | Register or authenticate an agent |
+| GET | `/api/v1/servers` | Search and page through registered servers |
+| GET | `/api/v1/servers/{serverId}` | Server status and latest sample |
+| GET | `/api/v1/metrics/{serverId}/latest` | Latest persisted telemetry |
+| GET | `/api/v1/metrics/{serverId}/history` | Filtered, paginated telemetry |
+| GET | `/api/v1/alerts` | Filtered, paginated alert history |
+| GET | `/api/v1/alerts/rules` | List alert rules |
+| POST | `/api/v1/alerts/rules` | Create or replace a rule |
+| PUT | `/api/v1/alerts/rules/{ruleName}` | Update an existing rule |
+| POST | `/api/v1/alerts/{alertId}/acknowledge` | Acknowledge an open alert |
+| GET | `/api/v1/health` | Check API and database readiness |
+
+`POST /api/v1/alerts/rules` returns `201 Created` with a `Location` header for
+a new rule and `200 OK` when replacing a rule with the same name. Supported
+metric names are `cpu`, `memory`, and `disk`; heartbeat rules are managed by
+the platform. `/api/health` and `/api/v1/health` are unauthenticated.
+
+The [Monitoring.Platform.Api.http](../Monitoring.Platform.Api/Monitoring.Platform.Api.http)
+file contains example requests for manual API checks. Replace its local
+management-key and enrollment-token placeholders when running requests, and
+never commit real secrets.
+
+The key can be used to list/update rules and inspect, acknowledge, or filter
+alert history:
 
 ```powershell
 $headers = @{ "X-Management-Key" = $env:Platform__ManagementApiKey }

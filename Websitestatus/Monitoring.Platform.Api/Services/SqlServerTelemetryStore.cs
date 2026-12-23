@@ -13,6 +13,7 @@ public sealed class SqlServerTelemetryStore : ITelemetryStore, IAlertManagementS
     private readonly string _connectionString;
     private readonly int _retentionDays;
     private readonly int _hourlyRetentionDays;
+    private readonly int _collectionIntervalSeconds;
     private long _nextCleanupUtcTicks;
 
     /// <summary>Creates a SQL Server telemetry store from platform settings.</summary>
@@ -36,6 +37,7 @@ public sealed class SqlServerTelemetryStore : ITelemetryStore, IAlertManagementS
         _connectionString = platformOptions.SqlServerConnectionString;
         _retentionDays = platformOptions.TelemetryRetentionDays;
         _hourlyRetentionDays = platformOptions.TelemetryHourlyRetentionDays;
+        _collectionIntervalSeconds = platformOptions.CollectionIntervalSeconds;
     }
 
     /// <inheritdoc />
@@ -283,6 +285,165 @@ public sealed class SqlServerTelemetryStore : ITelemetryStore, IAlertManagementS
     }
 
     /// <inheritdoc />
+    public async Task<PagedResponse<ServerSummaryResponse>> GetServersAsync(
+        string? search,
+        string? connectivityStatus,
+        string? currentHealth,
+        int page,
+        int pageSize,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new SqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        const string filter = """
+            FROM dbo.Servers s
+            LEFT JOIN dbo.ServerStatus st ON st.ServerId = s.ServerId
+            LEFT JOIN dbo.AgentConfigurations ac ON ac.ServerId = s.ServerId
+            WHERE (@search IS NULL OR CHARINDEX(@search, s.ServerId) > 0
+                OR CHARINDEX(@search, s.MachineName) > 0
+                OR CHARINDEX(@search, s.Hostname) > 0)
+                AND (@connectivityStatus IS NULL OR COALESCE(st.ConnectivityStatus, N'Unknown') = @connectivityStatus)
+                AND (@currentHealth IS NULL OR COALESCE(st.CurrentHealth, N'Unknown') = @currentHealth)
+            """;
+
+        await using var countCommand = connection.CreateCommand();
+        countCommand.CommandText = $"SELECT COUNT_BIG(*) {filter};";
+        AddServerFilterParameters(countCommand, search, connectivityStatus, currentHealth);
+        long totalCount = Convert.ToInt64(
+            await countCommand.ExecuteScalarAsync(cancellationToken),
+            System.Globalization.CultureInfo.InvariantCulture);
+
+        var servers = new List<ServerSummaryResponse>();
+        await using var command = connection.CreateCommand();
+        command.CommandText = $"""
+            SELECT s.ServerId, s.MachineName, s.Hostname, s.OperatingSystem, s.AgentVersion,
+                s.RegisteredAtUtc, s.UpdatedAtUtc,
+                COALESCE(ac.CollectionIntervalSeconds, @defaultInterval),
+                COALESCE(st.CurrentHealth, N'Unknown'), COALESCE(st.ConnectivityStatus, N'Unknown'),
+                st.LastSeenAtUtc, st.LastMetricCollectedAtUtc
+            {filter}
+            ORDER BY s.MachineName, s.ServerId
+            OFFSET @offset ROWS FETCH NEXT @pageSize ROWS ONLY;
+            """;
+        AddServerFilterParameters(command, search, connectivityStatus, currentHealth);
+        command.Parameters.Add("@defaultInterval", SqlDbType.Int).Value = _collectionIntervalSeconds;
+        command.Parameters.Add("@offset", SqlDbType.BigInt).Value = (long)(page - 1) * pageSize;
+        command.Parameters.Add("@pageSize", SqlDbType.Int).Value = pageSize;
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            servers.Add(ReadServerSummary(reader));
+        }
+
+        return new PagedResponse<ServerSummaryResponse>(servers, page, pageSize, totalCount);
+    }
+
+    /// <inheritdoc />
+    public async Task<ServerSummaryResponse?> GetServerAsync(
+        string serverId,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new SqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT s.ServerId, s.MachineName, s.Hostname, s.OperatingSystem, s.AgentVersion,
+                s.RegisteredAtUtc, s.UpdatedAtUtc,
+                COALESCE(ac.CollectionIntervalSeconds, @defaultInterval),
+                COALESCE(st.CurrentHealth, N'Unknown'), COALESCE(st.ConnectivityStatus, N'Unknown'),
+                st.LastSeenAtUtc, st.LastMetricCollectedAtUtc
+            FROM dbo.Servers s
+            LEFT JOIN dbo.ServerStatus st ON st.ServerId = s.ServerId
+            LEFT JOIN dbo.AgentConfigurations ac ON ac.ServerId = s.ServerId
+            WHERE s.ServerId = @serverId;
+            """;
+        command.Parameters.Add("@serverId", SqlDbType.NVarChar, 64).Value = serverId;
+        command.Parameters.Add("@defaultInterval", SqlDbType.Int).Value = _collectionIntervalSeconds;
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken)
+            ? ReadServerSummary(reader)
+            : null;
+    }
+
+    /// <inheritdoc />
+    public async Task<TelemetrySampleResponse?> GetLatestTelemetryAsync(
+        string serverId,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new SqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT TOP (1) ServerId, SessionId, SequenceNumber, TimestampUtc,
+                OverallHealth, EnvelopeJson
+            FROM dbo.TelemetryMetrics
+            WHERE ServerId = @serverId
+            ORDER BY TimestampUtc DESC, SessionId DESC, SequenceNumber DESC;
+            """;
+        command.Parameters.Add("@serverId", SqlDbType.NVarChar, 64).Value = serverId;
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken)
+            ? ReadTelemetrySample(reader)
+            : null;
+    }
+
+    /// <inheritdoc />
+    public async Task<PagedResponse<TelemetrySampleResponse>> GetTelemetryHistoryAsync(
+        string serverId,
+        DateTimeOffset? fromUtc,
+        DateTimeOffset? toUtc,
+        int page,
+        int pageSize,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new SqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        const string filter = """
+            FROM dbo.TelemetryMetrics
+            WHERE ServerId = @serverId
+                AND (@fromUtc IS NULL OR TimestampUtc >= @fromUtc)
+                AND (@toUtc IS NULL OR TimestampUtc <= @toUtc)
+            """;
+
+        await using var countCommand = connection.CreateCommand();
+        countCommand.CommandText = $"SELECT COUNT_BIG(*) {filter};";
+        AddTelemetryHistoryParameters(countCommand, serverId, fromUtc, toUtc);
+        long totalCount = Convert.ToInt64(
+            await countCommand.ExecuteScalarAsync(cancellationToken),
+            System.Globalization.CultureInfo.InvariantCulture);
+
+        var samples = new List<TelemetrySampleResponse>();
+        await using var command = connection.CreateCommand();
+        command.CommandText = $"""
+            SELECT ServerId, SessionId, SequenceNumber, TimestampUtc,
+                OverallHealth, EnvelopeJson
+            {filter}
+            ORDER BY TimestampUtc ASC, SessionId ASC, SequenceNumber ASC
+            OFFSET @offset ROWS FETCH NEXT @pageSize ROWS ONLY;
+            """;
+        AddTelemetryHistoryParameters(command, serverId, fromUtc, toUtc);
+        command.Parameters.Add("@offset", SqlDbType.BigInt).Value = (long)(page - 1) * pageSize;
+        command.Parameters.Add("@pageSize", SqlDbType.Int).Value = pageSize;
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            samples.Add(ReadTelemetrySample(reader));
+        }
+
+        return new PagedResponse<TelemetrySampleResponse>(samples, page, pageSize, totalCount);
+    }
+
+    /// <inheritdoc />
+    public async Task CheckDatabaseHealthAsync(CancellationToken cancellationToken)
+    {
+        await using var connection = new SqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = "SELECT 1;";
+        await command.ExecuteScalarAsync(cancellationToken);
+    }
+
+    /// <inheritdoc />
     public async Task<IReadOnlyList<ConnectivityStatusChange>> EvaluateConnectivityAsync(
         DateTimeOffset nowUtc,
         int suspectedAfterSeconds,
@@ -515,6 +676,104 @@ public sealed class SqlServerTelemetryStore : ITelemetryStore, IAlertManagementS
     }
 
     /// <inheritdoc />
+    public async Task<AlertRuleUpsertResult> UpsertAlertRuleAsync(
+        string ruleName,
+        string metricName,
+        AlertRuleUpdate update,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new SqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using SqlTransaction transaction = (SqlTransaction)await connection.BeginTransactionAsync(
+            IsolationLevel.Serializable, cancellationToken);
+
+        await using var exists = connection.CreateCommand();
+        exists.Transaction = transaction;
+        exists.CommandText = """
+            SELECT AlertRuleId
+            FROM dbo.AlertRules WITH (UPDLOCK, HOLDLOCK)
+            WHERE RuleName = @ruleName;
+            """;
+        exists.Parameters.Add("@ruleName", SqlDbType.NVarChar, 100).Value = ruleName;
+        bool created = await exists.ExecuteScalarAsync(cancellationToken) is null;
+
+        await using var save = connection.CreateCommand();
+        save.Transaction = transaction;
+        save.CommandText = created
+            ? """
+              INSERT INTO dbo.AlertRules (
+                  RuleName, MetricName, WarningThreshold, CriticalThreshold,
+                  EvaluationWindowSeconds, RequiredConsecutiveSamples, Enabled)
+              VALUES (
+                  @ruleName, @metricName, @warning, @critical,
+                  @window, @samples, @enabled);
+              """
+            : """
+              UPDATE dbo.AlertRules
+              SET MetricName = @metricName,
+                  WarningThreshold = @warning,
+                  CriticalThreshold = @critical,
+                  EvaluationWindowSeconds = @window,
+                  RequiredConsecutiveSamples = @samples,
+                  Enabled = @enabled
+              WHERE RuleName = @ruleName;
+              """;
+        save.Parameters.Add("@ruleName", SqlDbType.NVarChar, 100).Value = ruleName;
+        save.Parameters.Add("@metricName", SqlDbType.NVarChar, 32).Value = metricName;
+        save.Parameters.Add("@warning", SqlDbType.Float).Value = update.WarningThreshold;
+        save.Parameters.Add("@critical", SqlDbType.Float).Value = update.CriticalThreshold;
+        save.Parameters.Add("@window", SqlDbType.Int).Value = update.EvaluationWindowSeconds;
+        save.Parameters.Add("@samples", SqlDbType.Int).Value = update.RequiredConsecutiveSamples;
+        save.Parameters.Add("@enabled", SqlDbType.Bit).Value = update.Enabled;
+        int affected = await save.ExecuteNonQueryAsync(cancellationToken);
+        if (affected != 1)
+        {
+            throw new InvalidOperationException("The alert rule could not be saved.");
+        }
+
+        if (!update.Enabled)
+        {
+            await using var resolve = connection.CreateCommand();
+            resolve.Transaction = transaction;
+            resolve.CommandText = """
+                UPDATE dbo.Alerts
+                SET Status = N'Resolved', ResolvedAtUtc = SYSUTCDATETIME()
+                WHERE AlertRuleId = (SELECT AlertRuleId FROM dbo.AlertRules WHERE RuleName = @ruleName)
+                    AND Status IN (N'Open', N'Acknowledged');
+                """;
+            resolve.Parameters.Add("@ruleName", SqlDbType.NVarChar, 100).Value = ruleName;
+            await resolve.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        await using var read = connection.CreateCommand();
+        read.Transaction = transaction;
+        read.CommandText = """
+            SELECT RuleName, MetricName, WarningThreshold, CriticalThreshold,
+                EvaluationWindowSeconds, RequiredConsecutiveSamples, Enabled
+            FROM dbo.AlertRules
+            WHERE RuleName = @ruleName;
+            """;
+        read.Parameters.Add("@ruleName", SqlDbType.NVarChar, 100).Value = ruleName;
+        await using var reader = await read.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
+        {
+            throw new InvalidOperationException("The saved alert rule could not be read.");
+        }
+
+        var rule = new AlertRuleConfiguration(
+            reader.GetString(0),
+            reader.GetString(1),
+            reader.GetDouble(2),
+            reader.GetDouble(3),
+            reader.GetInt32(4),
+            reader.GetInt32(5),
+            reader.GetBoolean(6));
+        await reader.DisposeAsync();
+        await transaction.CommitAsync(cancellationToken);
+        return new AlertRuleUpsertResult(rule, created);
+    }
+
+    /// <inheritdoc />
     public async Task<IReadOnlyList<AlertHistoryItem>> GetAlertHistoryAsync(
         string? status,
         string? serverId,
@@ -563,6 +822,72 @@ public sealed class SqlServerTelemetryStore : ITelemetryStore, IAlertManagementS
         }
 
         return alerts;
+    }
+
+    /// <inheritdoc />
+    public async Task<PagedResponse<AlertHistoryItem>> GetAlertHistoryPageAsync(
+        string? status,
+        string? serverId,
+        DateTimeOffset? fromUtc,
+        DateTimeOffset? toUtc,
+        int page,
+        int pageSize,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new SqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        const string filter = """
+            FROM dbo.Alerts a
+            INNER JOIN dbo.AlertRules r ON r.AlertRuleId = a.AlertRuleId
+            WHERE (@status IS NULL OR a.Status = @status)
+                AND (@serverId IS NULL OR a.ServerId = @serverId)
+                AND (@fromUtc IS NULL OR a.TriggeredAtUtc >= @fromUtc)
+                AND (@toUtc IS NULL OR a.TriggeredAtUtc <= @toUtc)
+            """;
+
+        await using var countCommand = connection.CreateCommand();
+        countCommand.CommandText = $"SELECT COUNT_BIG(*) {filter};";
+        AddAlertHistoryPageParameters(countCommand, status, serverId, fromUtc, toUtc);
+        long totalCount = Convert.ToInt64(
+            await countCommand.ExecuteScalarAsync(cancellationToken),
+            System.Globalization.CultureInfo.InvariantCulture);
+
+        var alerts = new List<AlertHistoryItem>();
+        await using var command = connection.CreateCommand();
+        command.CommandText = $"""
+            SELECT a.AlertId, a.ServerId, r.RuleName, r.MetricName,
+                a.Severity, a.Status, a.ObservedValue, a.TriggeredAtUtc,
+                a.LastObservedAtUtc, a.AcknowledgedAtUtc, a.AcknowledgedBy, a.ResolvedAtUtc
+            {filter}
+            ORDER BY a.TriggeredAtUtc DESC, a.AlertId DESC
+            OFFSET @offset ROWS FETCH NEXT @pageSize ROWS ONLY;
+            """;
+        AddAlertHistoryPageParameters(command, status, serverId, fromUtc, toUtc);
+        command.Parameters.Add("@offset", SqlDbType.BigInt).Value = (long)(page - 1) * pageSize;
+        command.Parameters.Add("@pageSize", SqlDbType.Int).Value = pageSize;
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            alerts.Add(new AlertHistoryItem(
+                reader.GetInt64(0),
+                reader.GetString(1),
+                reader.GetString(2),
+                reader.GetString(3),
+                reader.GetString(4),
+                reader.GetString(5),
+                reader.GetDouble(6),
+                new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(7), DateTimeKind.Utc)),
+                new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(8), DateTimeKind.Utc)),
+                reader.IsDBNull(9)
+                    ? null
+                    : new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(9), DateTimeKind.Utc)),
+                reader.IsDBNull(10) ? null : reader.GetString(10),
+                reader.IsDBNull(11)
+                    ? null
+                    : new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(11), DateTimeKind.Utc))));
+        }
+
+        return new PagedResponse<AlertHistoryItem>(alerts, page, pageSize, totalCount);
     }
 
     /// <inheritdoc />
@@ -1253,6 +1578,89 @@ public sealed class SqlServerTelemetryStore : ITelemetryStore, IAlertManagementS
         command.Parameters.Add("@hourlyCutoff", SqlDbType.DateTime2).Value =
             DateTime.UtcNow.AddDays(-_hourlyRetentionDays);
         await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private void AddServerFilterParameters(
+        SqlCommand command,
+        string? search,
+        string? connectivityStatus,
+        string? currentHealth)
+    {
+        command.Parameters.Add("@search", SqlDbType.NVarChar, 520).Value =
+            search is null ? DBNull.Value : search;
+        command.Parameters.Add("@connectivityStatus", SqlDbType.NVarChar, 16).Value =
+            connectivityStatus is null ? DBNull.Value : connectivityStatus;
+        command.Parameters.Add("@currentHealth", SqlDbType.NVarChar, 16).Value =
+            currentHealth is null ? DBNull.Value : currentHealth;
+    }
+
+    private static void AddAlertHistoryPageParameters(
+        SqlCommand command,
+        string? status,
+        string? serverId,
+        DateTimeOffset? fromUtc,
+        DateTimeOffset? toUtc)
+    {
+        command.Parameters.Add("@status", SqlDbType.NVarChar, 16).Value =
+            status is null ? DBNull.Value : status;
+        command.Parameters.Add("@serverId", SqlDbType.NVarChar, 64).Value =
+            serverId is null ? DBNull.Value : serverId;
+        command.Parameters.Add("@fromUtc", SqlDbType.DateTime2).Value =
+            fromUtc is null ? DBNull.Value : fromUtc.Value.UtcDateTime;
+        command.Parameters.Add("@toUtc", SqlDbType.DateTime2).Value =
+            toUtc is null ? DBNull.Value : toUtc.Value.UtcDateTime;
+    }
+
+    private static void AddTelemetryHistoryParameters(
+        SqlCommand command,
+        string serverId,
+        DateTimeOffset? fromUtc,
+        DateTimeOffset? toUtc)
+    {
+        command.Parameters.Add("@serverId", SqlDbType.NVarChar, 64).Value = serverId;
+        command.Parameters.Add("@fromUtc", SqlDbType.DateTime2).Value =
+            fromUtc is null ? DBNull.Value : fromUtc.Value.UtcDateTime;
+        command.Parameters.Add("@toUtc", SqlDbType.DateTime2).Value =
+            toUtc is null ? DBNull.Value : toUtc.Value.UtcDateTime;
+    }
+
+    private ServerSummaryResponse ReadServerSummary(SqlDataReader reader) =>
+        new(
+            reader.GetString(0),
+            reader.GetString(1),
+            reader.GetString(2),
+            reader.GetString(3),
+            reader.GetString(4),
+            new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(5), DateTimeKind.Utc)),
+            new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(6), DateTimeKind.Utc)),
+            reader.GetInt32(7),
+            reader.GetString(8),
+            reader.GetString(9),
+            reader.IsDBNull(10)
+                ? null
+                : new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(10), DateTimeKind.Utc)),
+            reader.IsDBNull(11)
+                ? null
+                : new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(11), DateTimeKind.Utc)));
+
+    private static TelemetrySampleResponse ReadTelemetrySample(SqlDataReader reader)
+    {
+        string serverId = reader.GetString(0);
+        AgentTelemetryEnvelope envelope =
+            JsonSerializer.Deserialize<AgentTelemetryEnvelope>(reader.GetString(5), JsonOptions)
+            ?? throw new InvalidDataException("A persisted telemetry envelope could not be deserialized.");
+        if (!string.Equals(envelope.ServerId, serverId, StringComparison.Ordinal))
+        {
+            throw new InvalidDataException("A persisted telemetry envelope has an inconsistent server ID.");
+        }
+
+        return new TelemetrySampleResponse(
+            serverId,
+            reader.GetString(1),
+            reader.GetInt64(2),
+            new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(3), DateTimeKind.Utc)),
+            envelope.OverallHealth,
+            envelope);
     }
 
     private static SqlCommand CreateCommand(SqlConnection connection, SqlTransaction transaction, string text)

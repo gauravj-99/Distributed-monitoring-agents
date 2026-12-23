@@ -12,6 +12,7 @@ public sealed class SqliteTelemetryStore : ITelemetryStore, IAlertManagementStor
     private readonly string _connectionString;
     private readonly int _retentionDays;
     private readonly int _alertRetentionDays;
+    private readonly int _collectionIntervalSeconds;
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private DateTimeOffset _nextCleanupUtc;
 
@@ -42,6 +43,7 @@ public sealed class SqliteTelemetryStore : ITelemetryStore, IAlertManagementStor
         }.ToString();
         _retentionDays = platformOptions.TelemetryRetentionDays;
         _alertRetentionDays = platformOptions.TelemetryHourlyRetentionDays;
+        _collectionIntervalSeconds = platformOptions.CollectionIntervalSeconds;
     }
 
     /// <inheritdoc />
@@ -170,6 +172,160 @@ public sealed class SqliteTelemetryStore : ITelemetryStore, IAlertManagementStor
             WHERE LastSeenAtUnixMilliseconds = 0;
             """;
         await backfill.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    /// <inheritdoc />
+    public async Task<PagedResponse<ServerSummaryResponse>> GetServersAsync(
+        string? search,
+        string? connectivityStatus,
+        string? currentHealth,
+        int page,
+        int pageSize,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new SqliteConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        const string filter = """
+            FROM Agents a
+            LEFT JOIN LatestServerHealth h ON h.ServerId = a.ServerId
+            WHERE ($search IS NULL OR instr(lower(a.ServerId), lower($search)) > 0
+                OR instr(lower(a.MachineName), lower($search)) > 0
+                OR instr(lower(a.Hostname), lower($search)) > 0)
+                AND ($connectivityStatus IS NULL OR COALESCE(h.ConnectivityStatus, 'Unknown') = $connectivityStatus)
+                AND ($currentHealth IS NULL OR COALESCE(h.Health, 'Unknown') = $currentHealth)
+            """;
+
+        await using var countCommand = connection.CreateCommand();
+        countCommand.CommandText = $"SELECT COUNT(*) {filter};";
+        AddServerFilterParameters(countCommand, search, connectivityStatus, currentHealth);
+        long totalCount = Convert.ToInt64(
+            await countCommand.ExecuteScalarAsync(cancellationToken),
+            System.Globalization.CultureInfo.InvariantCulture);
+
+        var servers = new List<ServerSummaryResponse>();
+        await using var command = connection.CreateCommand();
+        command.CommandText = $"""
+            SELECT a.ServerId, a.MachineName, a.Hostname, a.OperatingSystem, a.AgentVersion,
+                a.CreatedAtUnix, a.UpdatedAtUnix,
+                COALESCE(h.Health, 'Unknown'), COALESCE(h.ConnectivityStatus, 'Unknown'),
+                h.LastSeenAtUnixMilliseconds, h.CollectedAtUnixMilliseconds
+            {filter}
+            ORDER BY a.MachineName, a.ServerId
+            LIMIT $pageSize OFFSET $offset;
+            """;
+        AddServerFilterParameters(command, search, connectivityStatus, currentHealth);
+        command.Parameters.AddWithValue("$pageSize", pageSize);
+        command.Parameters.AddWithValue("$offset", (long)(page - 1) * pageSize);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            servers.Add(ReadServerSummary(reader));
+        }
+
+        return new PagedResponse<ServerSummaryResponse>(servers, page, pageSize, totalCount);
+    }
+
+    /// <inheritdoc />
+    public async Task<ServerSummaryResponse?> GetServerAsync(
+        string serverId,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new SqliteConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT a.ServerId, a.MachineName, a.Hostname, a.OperatingSystem, a.AgentVersion,
+                a.CreatedAtUnix, a.UpdatedAtUnix,
+                COALESCE(h.Health, 'Unknown'), COALESCE(h.ConnectivityStatus, 'Unknown'),
+                h.LastSeenAtUnixMilliseconds, h.CollectedAtUnixMilliseconds
+            FROM Agents a
+            LEFT JOIN LatestServerHealth h ON h.ServerId = a.ServerId
+            WHERE a.ServerId = $serverId;
+            """;
+        command.Parameters.AddWithValue("$serverId", serverId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken)
+            ? ReadServerSummary(reader)
+            : null;
+    }
+
+    /// <inheritdoc />
+    public async Task<TelemetrySampleResponse?> GetLatestTelemetryAsync(
+        string serverId,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new SqliteConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT ServerId, SessionId, SequenceNumber, CollectedAtUnixMilliseconds,
+                OverallHealth, EnvelopeJson
+            FROM TelemetryHistory
+            WHERE ServerId = $serverId
+            ORDER BY CollectedAtUnixMilliseconds DESC, SessionId DESC, SequenceNumber DESC
+            LIMIT 1;
+            """;
+        command.Parameters.AddWithValue("$serverId", serverId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken)
+            ? ReadTelemetrySample(reader)
+            : null;
+    }
+
+    /// <inheritdoc />
+    public async Task<PagedResponse<TelemetrySampleResponse>> GetTelemetryHistoryAsync(
+        string serverId,
+        DateTimeOffset? fromUtc,
+        DateTimeOffset? toUtc,
+        int page,
+        int pageSize,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new SqliteConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        const string filter = """
+            FROM TelemetryHistory
+            WHERE ServerId = $serverId
+                AND ($fromUtc IS NULL OR CollectedAtUnixMilliseconds >= $fromUtc)
+                AND ($toUtc IS NULL OR CollectedAtUnixMilliseconds <= $toUtc)
+            """;
+
+        await using var countCommand = connection.CreateCommand();
+        countCommand.CommandText = $"SELECT COUNT(*) {filter};";
+        AddTelemetryHistoryParameters(countCommand, serverId, fromUtc, toUtc);
+        long totalCount = Convert.ToInt64(
+            await countCommand.ExecuteScalarAsync(cancellationToken),
+            System.Globalization.CultureInfo.InvariantCulture);
+
+        var samples = new List<TelemetrySampleResponse>();
+        await using var command = connection.CreateCommand();
+        command.CommandText = $"""
+            SELECT ServerId, SessionId, SequenceNumber, CollectedAtUnixMilliseconds,
+                OverallHealth, EnvelopeJson
+            {filter}
+            ORDER BY CollectedAtUnixMilliseconds ASC, SessionId ASC, SequenceNumber ASC
+            LIMIT $pageSize OFFSET $offset;
+            """;
+        AddTelemetryHistoryParameters(command, serverId, fromUtc, toUtc);
+        command.Parameters.AddWithValue("$pageSize", pageSize);
+        command.Parameters.AddWithValue("$offset", (long)(page - 1) * pageSize);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            samples.Add(ReadTelemetrySample(reader));
+        }
+
+        return new PagedResponse<TelemetrySampleResponse>(samples, page, pageSize, totalCount);
+    }
+
+    /// <inheritdoc />
+    public async Task CheckDatabaseHealthAsync(CancellationToken cancellationToken)
+    {
+        await using var connection = new SqliteConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = "SELECT 1;";
+        await command.ExecuteScalarAsync(cancellationToken);
     }
 
     /// <inheritdoc />
@@ -403,6 +559,96 @@ public sealed class SqliteTelemetryStore : ITelemetryStore, IAlertManagementStor
     }
 
     /// <inheritdoc />
+    public async Task<AlertRuleUpsertResult> UpsertAlertRuleAsync(
+        string ruleName,
+        string metricName,
+        AlertRuleUpdate update,
+        CancellationToken cancellationToken)
+    {
+        await _writeLock.WaitAsync(cancellationToken);
+        try
+        {
+            await using var connection = new SqliteConnection(_connectionString);
+            await connection.OpenAsync(cancellationToken);
+            using SqliteTransaction transaction = connection.BeginTransaction();
+
+            await using var exists = connection.CreateCommand();
+            exists.Transaction = transaction;
+            exists.CommandText = "SELECT 1 FROM AlertRules WHERE RuleName = $ruleName;";
+            exists.Parameters.AddWithValue("$ruleName", ruleName);
+            bool created = await exists.ExecuteScalarAsync(cancellationToken) is null;
+
+            await using var save = connection.CreateCommand();
+            save.Transaction = transaction;
+            save.CommandText = """
+                INSERT INTO AlertRules (
+                    RuleName, MetricName, WarningThreshold, CriticalThreshold,
+                    EvaluationWindowSeconds, RequiredConsecutiveSamples, Enabled)
+                VALUES (
+                    $ruleName, $metricName, $warning, $critical,
+                    $window, $samples, $enabled)
+                ON CONFLICT (RuleName) DO UPDATE SET
+                    MetricName = excluded.MetricName,
+                    WarningThreshold = excluded.WarningThreshold,
+                    CriticalThreshold = excluded.CriticalThreshold,
+                    EvaluationWindowSeconds = excluded.EvaluationWindowSeconds,
+                    RequiredConsecutiveSamples = excluded.RequiredConsecutiveSamples,
+                    Enabled = excluded.Enabled;
+                """;
+            AddAlertRuleParameters(save, ruleName, metricName, update);
+            await save.ExecuteNonQueryAsync(cancellationToken);
+
+            if (!update.Enabled)
+            {
+                await using var resolve = connection.CreateCommand();
+                resolve.Transaction = transaction;
+                resolve.CommandText = """
+                    UPDATE Alerts
+                    SET Status = 'Resolved',
+                        ResolvedAtUnixMilliseconds = $resolvedAt
+                    WHERE AlertRuleId = (SELECT AlertRuleId FROM AlertRules WHERE RuleName = $ruleName)
+                        AND Status IN ('Open', 'Acknowledged');
+                    """;
+                resolve.Parameters.AddWithValue(
+                    "$resolvedAt", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                resolve.Parameters.AddWithValue("$ruleName", ruleName);
+                await resolve.ExecuteNonQueryAsync(cancellationToken);
+            }
+
+            await using var read = connection.CreateCommand();
+            read.Transaction = transaction;
+            read.CommandText = """
+                SELECT RuleName, MetricName, WarningThreshold, CriticalThreshold,
+                    EvaluationWindowSeconds, RequiredConsecutiveSamples, Enabled
+                FROM AlertRules
+                WHERE RuleName = $ruleName;
+                """;
+            read.Parameters.AddWithValue("$ruleName", ruleName);
+            await using var reader = await read.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken))
+            {
+                throw new InvalidOperationException("The saved alert rule could not be read.");
+            }
+
+            var rule = new AlertRuleConfiguration(
+                reader.GetString(0),
+                reader.GetString(1),
+                reader.GetDouble(2),
+                reader.GetDouble(3),
+                reader.GetInt32(4),
+                reader.GetInt32(5),
+                reader.GetInt64(6) != 0);
+            await reader.DisposeAsync();
+            transaction.Commit();
+            return new AlertRuleUpsertResult(rule, created);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    /// <inheritdoc />
     public async Task<IReadOnlyList<AlertHistoryItem>> GetAlertHistoryAsync(
         string? status,
         string? serverId,
@@ -451,6 +697,73 @@ public sealed class SqliteTelemetryStore : ITelemetryStore, IAlertManagementStor
         }
 
         return alerts;
+    }
+
+    /// <inheritdoc />
+    public async Task<PagedResponse<AlertHistoryItem>> GetAlertHistoryPageAsync(
+        string? status,
+        string? serverId,
+        DateTimeOffset? fromUtc,
+        DateTimeOffset? toUtc,
+        int page,
+        int pageSize,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new SqliteConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        const string filter = """
+            FROM Alerts a
+            INNER JOIN AlertRules r ON r.AlertRuleId = a.AlertRuleId
+            WHERE ($status IS NULL OR a.Status = $status)
+                AND ($serverId IS NULL OR a.ServerId = $serverId)
+                AND ($fromUtc IS NULL OR a.TriggeredAtUnixMilliseconds >= $fromUtc)
+                AND ($toUtc IS NULL OR a.TriggeredAtUnixMilliseconds <= $toUtc)
+            """;
+
+        await using var countCommand = connection.CreateCommand();
+        countCommand.CommandText = $"SELECT COUNT(*) {filter};";
+        AddAlertHistoryPageParameters(countCommand, status, serverId, fromUtc, toUtc);
+        long totalCount = Convert.ToInt64(
+            await countCommand.ExecuteScalarAsync(cancellationToken),
+            System.Globalization.CultureInfo.InvariantCulture);
+
+        var alerts = new List<AlertHistoryItem>();
+        await using var command = connection.CreateCommand();
+        command.CommandText = $"""
+            SELECT a.AlertId, a.ServerId, r.RuleName, r.MetricName,
+                a.Severity, a.Status, a.ObservedValue, a.TriggeredAtUnixMilliseconds,
+                a.LastObservedAtUnixMilliseconds, a.AcknowledgedAtUnixMilliseconds,
+                a.AcknowledgedBy, a.ResolvedAtUnixMilliseconds
+            {filter}
+            ORDER BY a.TriggeredAtUnixMilliseconds DESC, a.AlertId DESC
+            LIMIT $pageSize OFFSET $offset;
+            """;
+        AddAlertHistoryPageParameters(command, status, serverId, fromUtc, toUtc);
+        command.Parameters.AddWithValue("$pageSize", pageSize);
+        command.Parameters.AddWithValue("$offset", (long)(page - 1) * pageSize);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            alerts.Add(new AlertHistoryItem(
+                reader.GetInt64(0),
+                reader.GetString(1),
+                reader.GetString(2),
+                reader.GetString(3),
+                reader.GetString(4),
+                reader.GetString(5),
+                reader.GetDouble(6),
+                DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(7)),
+                DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(8)),
+                reader.IsDBNull(9)
+                    ? null
+                    : DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(9)),
+                reader.IsDBNull(10) ? null : reader.GetString(10),
+                reader.IsDBNull(11)
+                    ? null
+                    : DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(11))));
+        }
+
+        return new PagedResponse<AlertHistoryItem>(alerts, page, pageSize, totalCount);
     }
 
     /// <inheritdoc />
@@ -574,6 +887,106 @@ public sealed class SqliteTelemetryStore : ITelemetryStore, IAlertManagementStor
         insert.Parameters.AddWithValue("$value", offlineSeconds);
         insert.Parameters.AddWithValue("$now", now);
         await insert.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private void AddServerFilterParameters(
+        SqliteCommand command,
+        string? search,
+        string? connectivityStatus,
+        string? currentHealth)
+    {
+        command.Parameters.AddWithValue(
+            "$search", search is null ? DBNull.Value : search);
+        command.Parameters.AddWithValue(
+            "$connectivityStatus", connectivityStatus is null ? DBNull.Value : connectivityStatus);
+        command.Parameters.AddWithValue(
+            "$currentHealth", currentHealth is null ? DBNull.Value : currentHealth);
+    }
+
+    private static void AddAlertRuleParameters(
+        SqliteCommand command,
+        string ruleName,
+        string metricName,
+        AlertRuleUpdate update)
+    {
+        command.Parameters.AddWithValue("$ruleName", ruleName);
+        command.Parameters.AddWithValue("$metricName", metricName);
+        command.Parameters.AddWithValue("$warning", update.WarningThreshold);
+        command.Parameters.AddWithValue("$critical", update.CriticalThreshold);
+        command.Parameters.AddWithValue("$window", update.EvaluationWindowSeconds);
+        command.Parameters.AddWithValue("$samples", update.RequiredConsecutiveSamples);
+        command.Parameters.AddWithValue("$enabled", update.Enabled ? 1 : 0);
+    }
+
+    private static void AddAlertHistoryPageParameters(
+        SqliteCommand command,
+        string? status,
+        string? serverId,
+        DateTimeOffset? fromUtc,
+        DateTimeOffset? toUtc)
+    {
+        command.Parameters.AddWithValue("$status", status is null ? DBNull.Value : status);
+        command.Parameters.AddWithValue("$serverId", serverId is null ? DBNull.Value : serverId);
+        command.Parameters.AddWithValue(
+            "$fromUtc",
+            fromUtc is null ? DBNull.Value : fromUtc.Value.ToUnixTimeMilliseconds());
+        command.Parameters.AddWithValue(
+            "$toUtc",
+            toUtc is null ? DBNull.Value : toUtc.Value.ToUnixTimeMilliseconds());
+    }
+
+    private static void AddTelemetryHistoryParameters(
+        SqliteCommand command,
+        string serverId,
+        DateTimeOffset? fromUtc,
+        DateTimeOffset? toUtc)
+    {
+        command.Parameters.AddWithValue("$serverId", serverId);
+        command.Parameters.AddWithValue(
+            "$fromUtc",
+            fromUtc is null ? DBNull.Value : fromUtc.Value.ToUnixTimeMilliseconds());
+        command.Parameters.AddWithValue(
+            "$toUtc",
+            toUtc is null ? DBNull.Value : toUtc.Value.ToUnixTimeMilliseconds());
+    }
+
+    private ServerSummaryResponse ReadServerSummary(SqliteDataReader reader) =>
+        new(
+            reader.GetString(0),
+            reader.GetString(1),
+            reader.GetString(2),
+            reader.GetString(3),
+            reader.GetString(4),
+            DateTimeOffset.FromUnixTimeSeconds(reader.GetInt64(5)),
+            DateTimeOffset.FromUnixTimeSeconds(reader.GetInt64(6)),
+            _collectionIntervalSeconds,
+            reader.GetString(7),
+            reader.GetString(8),
+            reader.IsDBNull(9) || reader.GetInt64(9) <= 0
+                ? null
+                : DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(9)),
+            reader.IsDBNull(10)
+                ? null
+                : DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(10)));
+
+    private static TelemetrySampleResponse ReadTelemetrySample(SqliteDataReader reader)
+    {
+        string serverId = reader.GetString(0);
+        AgentTelemetryEnvelope envelope =
+            JsonSerializer.Deserialize<AgentTelemetryEnvelope>(reader.GetString(5), JsonOptions)
+            ?? throw new InvalidDataException("A persisted telemetry envelope could not be deserialized.");
+        if (!string.Equals(envelope.ServerId, serverId, StringComparison.Ordinal))
+        {
+            throw new InvalidDataException("A persisted telemetry envelope has an inconsistent server ID.");
+        }
+
+        return new TelemetrySampleResponse(
+            serverId,
+            reader.GetString(1),
+            reader.GetInt64(2),
+            DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(3)),
+            envelope.OverallHealth,
+            envelope);
     }
 
     /// <inheritdoc />
