@@ -7,7 +7,7 @@ using Monitoring.Telemetry.Contracts;
 namespace Monitoring.Platform.Api.Services;
 
 /// <summary>Persists telemetry, status, alerts, and hourly aggregates in SQL Server.</summary>
-public sealed class SqlServerTelemetryStore : ITelemetryStore
+public sealed class SqlServerTelemetryStore : ITelemetryStore, IAlertManagementStore
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private readonly string _connectionString;
@@ -187,13 +187,27 @@ public sealed class SqlServerTelemetryStore : ITelemetryStore
                     WarningThreshold float NOT NULL,
                     CriticalThreshold float NOT NULL,
                     EvaluationWindowSeconds int NOT NULL,
+                    RequiredConsecutiveSamples int NOT NULL
+                        CONSTRAINT DF_AlertRules_RequiredConsecutiveSamples DEFAULT 1,
                     Enabled bit NOT NULL,
                     CONSTRAINT CK_AlertRules_Thresholds CHECK (
                         WarningThreshold >= 0 AND WarningThreshold <= 100 AND
                         CriticalThreshold > WarningThreshold AND CriticalThreshold <= 100),
-                    CONSTRAINT CK_AlertRules_Window CHECK (EvaluationWindowSeconds >= 0)
+                    CONSTRAINT CK_AlertRules_Window CHECK (EvaluationWindowSeconds >= 0),
+                    CONSTRAINT CK_AlertRules_Consecutive CHECK (RequiredConsecutiveSamples >= 1)
                 );
             END;
+            IF COL_LENGTH(N'dbo.AlertRules', N'RequiredConsecutiveSamples') IS NULL
+            BEGIN
+                ALTER TABLE dbo.AlertRules ADD RequiredConsecutiveSamples int NOT NULL
+                    CONSTRAINT DF_AlertRules_RequiredConsecutiveSamples DEFAULT 1 WITH VALUES;
+            END;
+            IF NOT EXISTS (
+                SELECT 1 FROM sys.check_constraints
+                WHERE parent_object_id = OBJECT_ID(N'dbo.AlertRules')
+                    AND name = N'CK_AlertRules_Consecutive')
+                ALTER TABLE dbo.AlertRules WITH CHECK ADD CONSTRAINT CK_AlertRules_Consecutive
+                    CHECK (RequiredConsecutiveSamples >= 1);
             IF OBJECT_ID(N'dbo.Alerts', N'U') IS NULL
             BEGIN
                 CREATE TABLE dbo.Alerts (
@@ -205,16 +219,42 @@ public sealed class SqlServerTelemetryStore : ITelemetryStore
                     ObservedValue float NOT NULL,
                     TriggeredAtUtc datetime2(3) NOT NULL,
                     LastObservedAtUtc datetime2(3) NOT NULL,
+                    AcknowledgedAtUtc datetime2(3) NULL,
+                    AcknowledgedBy nvarchar(256) NULL,
                     ResolvedAtUtc datetime2(3) NULL,
-                    CONSTRAINT CK_Alerts_Status CHECK (Status IN (N'Open', N'Resolved')),
+                    CONSTRAINT CK_Alerts_Status CHECK (Status IN (N'Open', N'Acknowledged', N'Resolved')),
                     CONSTRAINT CK_Alerts_Severity CHECK (Severity IN (N'Warning', N'Critical')),
                     CONSTRAINT FK_Alerts_Servers FOREIGN KEY (ServerId) REFERENCES dbo.Servers(ServerId),
                     CONSTRAINT FK_Alerts_AlertRules FOREIGN KEY (AlertRuleId) REFERENCES dbo.AlertRules(AlertRuleId)
                 );
             END;
-            IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.Alerts') AND name = N'UX_Alerts_OneOpenPerRule')
+            IF COL_LENGTH(N'dbo.Alerts', N'AcknowledgedAtUtc') IS NULL
+                ALTER TABLE dbo.Alerts ADD AcknowledgedAtUtc datetime2(3) NULL;
+            IF COL_LENGTH(N'dbo.Alerts', N'AcknowledgedBy') IS NULL
+                ALTER TABLE dbo.Alerts ADD AcknowledgedBy nvarchar(256) NULL;
+            IF EXISTS (
+                SELECT 1 FROM sys.check_constraints
+                WHERE parent_object_id = OBJECT_ID(N'dbo.Alerts')
+                    AND name = N'CK_Alerts_Status'
+                    AND definition NOT LIKE N'%Acknowledged%')
+                ALTER TABLE dbo.Alerts DROP CONSTRAINT CK_Alerts_Status;
+            IF NOT EXISTS (
+                SELECT 1 FROM sys.check_constraints
+                WHERE parent_object_id = OBJECT_ID(N'dbo.Alerts') AND name = N'CK_Alerts_Status')
+                ALTER TABLE dbo.Alerts WITH CHECK ADD CONSTRAINT CK_Alerts_Status
+                    CHECK (Status IN (N'Open', N'Acknowledged', N'Resolved'));
+            IF EXISTS (
+                SELECT 1 FROM sys.indexes
+                WHERE object_id = OBJECT_ID(N'dbo.Alerts')
+                    AND name = N'UX_Alerts_OneOpenPerRule'
+                AND filter_definition NOT LIKE N'%Resolved%')
+                DROP INDEX UX_Alerts_OneOpenPerRule ON dbo.Alerts;
+            IF NOT EXISTS (
+                SELECT 1 FROM sys.indexes
+                WHERE object_id = OBJECT_ID(N'dbo.Alerts') AND name = N'UX_Alerts_OneOpenPerRule')
                 CREATE UNIQUE INDEX UX_Alerts_OneOpenPerRule
-                    ON dbo.Alerts (ServerId, AlertRuleId) WHERE Status = N'Open';
+                    ON dbo.Alerts (ServerId, AlertRuleId)
+                    WHERE Status <> N'Resolved';
             IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.Alerts') AND name = N'IX_Alerts_Server_Triggered')
                 CREATE INDEX IX_Alerts_Server_Triggered
                     ON dbo.Alerts (ServerId, TriggeredAtUtc DESC) INCLUDE (Status, Severity);
@@ -222,14 +262,17 @@ public sealed class SqlServerTelemetryStore : ITelemetryStore
                 CREATE INDEX IX_Alerts_Resolved ON dbo.Alerts (ResolvedAtUtc) WHERE Status = N'Resolved';
 
             IF NOT EXISTS (SELECT 1 FROM dbo.AlertRules WITH (UPDLOCK, HOLDLOCK) WHERE RuleName = N'cpu-usage')
-                INSERT INTO dbo.AlertRules (RuleName, MetricName, WarningThreshold, CriticalThreshold, EvaluationWindowSeconds, Enabled)
-                VALUES (N'cpu-usage', N'cpu', 80, 95, 0, 1);
+                INSERT INTO dbo.AlertRules (RuleName, MetricName, WarningThreshold, CriticalThreshold, EvaluationWindowSeconds, RequiredConsecutiveSamples, Enabled)
+                VALUES (N'cpu-usage', N'cpu', 80, 95, 0, 1, 1);
             IF NOT EXISTS (SELECT 1 FROM dbo.AlertRules WITH (UPDLOCK, HOLDLOCK) WHERE RuleName = N'memory-usage')
-                INSERT INTO dbo.AlertRules (RuleName, MetricName, WarningThreshold, CriticalThreshold, EvaluationWindowSeconds, Enabled)
-                VALUES (N'memory-usage', N'memory', 80, 95, 0, 1);
+                INSERT INTO dbo.AlertRules (RuleName, MetricName, WarningThreshold, CriticalThreshold, EvaluationWindowSeconds, RequiredConsecutiveSamples, Enabled)
+                VALUES (N'memory-usage', N'memory', 85, 95, 0, 1, 1);
             IF NOT EXISTS (SELECT 1 FROM dbo.AlertRules WITH (UPDLOCK, HOLDLOCK) WHERE RuleName = N'disk-usage')
-                INSERT INTO dbo.AlertRules (RuleName, MetricName, WarningThreshold, CriticalThreshold, EvaluationWindowSeconds, Enabled)
-                VALUES (N'disk-usage', N'disk', 80, 95, 0, 1);
+                INSERT INTO dbo.AlertRules (RuleName, MetricName, WarningThreshold, CriticalThreshold, EvaluationWindowSeconds, RequiredConsecutiveSamples, Enabled)
+                VALUES (N'disk-usage', N'disk', 80, 90, 0, 1, 1);
+            IF NOT EXISTS (SELECT 1 FROM dbo.AlertRules WITH (UPDLOCK, HOLDLOCK) WHERE RuleName = N'heartbeat-offline')
+                INSERT INTO dbo.AlertRules (RuleName, MetricName, WarningThreshold, CriticalThreshold, EvaluationWindowSeconds, RequiredConsecutiveSamples, Enabled)
+                VALUES (N'heartbeat-offline', N'heartbeat', 0, 1, 0, 1, 1);
             """;
         await command.ExecuteNonQueryAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
@@ -303,6 +346,13 @@ public sealed class SqlServerTelemetryStore : ITelemetryStore
             update.Parameters.Add("@previousStatus", SqlDbType.NVarChar, 16).Value = snapshot.Status;
             if (await update.ExecuteNonQueryAsync(cancellationToken) == 1)
             {
+                await UpdateHeartbeatAlertAsync(
+                    connection,
+                    snapshot.ServerId,
+                    currentStatus == AgentConnectivityStatus.Offline,
+                    lastSeenAtUtc,
+                    nowUtc,
+                    cancellationToken);
                 changes.Add(new ConnectivityStatusChange(
                     snapshot.ServerId,
                     previousStatus,
@@ -312,6 +362,229 @@ public sealed class SqlServerTelemetryStore : ITelemetryStore
         }
 
         return changes;
+    }
+
+    private static async Task UpdateHeartbeatAlertAsync(
+        SqlConnection connection,
+        string serverId,
+        bool isOffline,
+        DateTimeOffset lastSeenAtUtc,
+        DateTimeOffset nowUtc,
+        CancellationToken cancellationToken)
+    {
+        int? ruleId = null;
+        await using (var findRule = connection.CreateCommand())
+        {
+            findRule.CommandText = """
+                SELECT AlertRuleId FROM dbo.AlertRules
+                WHERE RuleName = N'heartbeat-offline' AND Enabled = 1;
+                """;
+            object? result = await findRule.ExecuteScalarAsync(cancellationToken);
+            if (result is not null)
+            {
+                ruleId = Convert.ToInt32(result, System.Globalization.CultureInfo.InvariantCulture);
+            }
+        }
+
+        if (ruleId is null)
+        {
+            return;
+        }
+
+        await using var findAlert = connection.CreateCommand();
+        findAlert.CommandText = """
+            SELECT AlertId FROM dbo.Alerts
+            WHERE ServerId = @serverId AND AlertRuleId = @ruleId
+                AND Status IN (N'Open', N'Acknowledged');
+            """;
+        findAlert.Parameters.Add("@serverId", SqlDbType.NVarChar, 64).Value = serverId;
+        findAlert.Parameters.Add("@ruleId", SqlDbType.Int).Value = ruleId.Value;
+        object? alertResult = await findAlert.ExecuteScalarAsync(cancellationToken);
+        long? alertId = alertResult is null
+            ? null
+            : Convert.ToInt64(alertResult, System.Globalization.CultureInfo.InvariantCulture);
+
+        if (!isOffline)
+        {
+            if (alertId is long existingId)
+            {
+                await using var resolve = connection.CreateCommand();
+                resolve.CommandText = """
+                    UPDATE dbo.Alerts
+                    SET Status = N'Resolved', ResolvedAtUtc = @now
+                    WHERE AlertId = @alertId;
+                    """;
+                resolve.Parameters.Add("@now", SqlDbType.DateTime2).Value = nowUtc.UtcDateTime;
+                resolve.Parameters.Add("@alertId", SqlDbType.BigInt).Value = existingId;
+                await resolve.ExecuteNonQueryAsync(cancellationToken);
+            }
+
+            return;
+        }
+
+        double offlineSeconds = Math.Max(0, (nowUtc - lastSeenAtUtc).TotalSeconds);
+        if (alertId is long openId)
+        {
+            await using var update = connection.CreateCommand();
+            update.CommandText = """
+                UPDATE dbo.Alerts
+                SET ObservedValue = @value, LastObservedAtUtc = @now
+                WHERE AlertId = @alertId;
+                """;
+            update.Parameters.Add("@value", SqlDbType.Float).Value = offlineSeconds;
+            update.Parameters.Add("@now", SqlDbType.DateTime2).Value = nowUtc.UtcDateTime;
+            update.Parameters.Add("@alertId", SqlDbType.BigInt).Value = openId;
+            await update.ExecuteNonQueryAsync(cancellationToken);
+            return;
+        }
+
+        await using var insert = connection.CreateCommand();
+        insert.CommandText = """
+            INSERT INTO dbo.Alerts (
+                ServerId, AlertRuleId, Severity, Status, ObservedValue,
+                TriggeredAtUtc, LastObservedAtUtc)
+            VALUES (@serverId, @ruleId, N'Critical', N'Open', @value, @now, @now);
+            """;
+        insert.Parameters.Add("@serverId", SqlDbType.NVarChar, 64).Value = serverId;
+        insert.Parameters.Add("@ruleId", SqlDbType.Int).Value = ruleId.Value;
+        insert.Parameters.Add("@value", SqlDbType.Float).Value = offlineSeconds;
+        insert.Parameters.Add("@now", SqlDbType.DateTime2).Value = nowUtc.UtcDateTime;
+        await insert.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<AlertRuleConfiguration>> GetAlertRulesAsync(
+        CancellationToken cancellationToken)
+    {
+        var rules = new List<AlertRuleConfiguration>();
+        await using var connection = new SqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT RuleName, MetricName, WarningThreshold, CriticalThreshold,
+                EvaluationWindowSeconds, RequiredConsecutiveSamples, Enabled
+            FROM dbo.AlertRules
+            ORDER BY RuleName;
+            """;
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            rules.Add(new AlertRuleConfiguration(
+                reader.GetString(0),
+                reader.GetString(1),
+                reader.GetDouble(2),
+                reader.GetDouble(3),
+                reader.GetInt32(4),
+                reader.GetInt32(5),
+                reader.GetBoolean(6)));
+        }
+
+        return rules;
+    }
+
+    /// <inheritdoc />
+    public async Task<bool> UpdateAlertRuleAsync(
+        string ruleName,
+        AlertRuleUpdate update,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new SqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            UPDATE dbo.AlertRules
+            SET WarningThreshold = @warning,
+                CriticalThreshold = @critical,
+                EvaluationWindowSeconds = @window,
+                RequiredConsecutiveSamples = @samples,
+                Enabled = @enabled
+            WHERE RuleName = @ruleName;
+            IF @@ROWCOUNT = 1 AND @enabled = 0
+                UPDATE dbo.Alerts
+                SET Status = N'Resolved', ResolvedAtUtc = SYSUTCDATETIME()
+                WHERE AlertRuleId = (SELECT AlertRuleId FROM dbo.AlertRules WHERE RuleName = @ruleName)
+                    AND Status IN (N'Open', N'Acknowledged');
+            """;
+        command.Parameters.Add("@warning", SqlDbType.Float).Value = update.WarningThreshold;
+        command.Parameters.Add("@critical", SqlDbType.Float).Value = update.CriticalThreshold;
+        command.Parameters.Add("@window", SqlDbType.Int).Value = update.EvaluationWindowSeconds;
+        command.Parameters.Add("@samples", SqlDbType.Int).Value = update.RequiredConsecutiveSamples;
+        command.Parameters.Add("@enabled", SqlDbType.Bit).Value = update.Enabled;
+        command.Parameters.Add("@ruleName", SqlDbType.NVarChar, 100).Value = ruleName;
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<AlertHistoryItem>> GetAlertHistoryAsync(
+        string? status,
+        string? serverId,
+        int limit,
+        CancellationToken cancellationToken)
+    {
+        var alerts = new List<AlertHistoryItem>();
+        await using var connection = new SqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT TOP (@limit) a.AlertId, a.ServerId, r.RuleName, r.MetricName,
+                a.Severity, a.Status, a.ObservedValue, a.TriggeredAtUtc,
+                a.LastObservedAtUtc, a.AcknowledgedAtUtc, a.AcknowledgedBy, a.ResolvedAtUtc
+            FROM dbo.Alerts a
+            INNER JOIN dbo.AlertRules r ON r.AlertRuleId = a.AlertRuleId
+            WHERE (@status IS NULL OR a.Status = @status)
+                AND (@serverId IS NULL OR a.ServerId = @serverId)
+            ORDER BY a.TriggeredAtUtc DESC, a.AlertId DESC;
+            """;
+        command.Parameters.Add("@limit", SqlDbType.Int).Value = limit;
+        command.Parameters.Add("@status", SqlDbType.NVarChar, 16).Value =
+            status is null ? DBNull.Value : status;
+        command.Parameters.Add("@serverId", SqlDbType.NVarChar, 64).Value =
+            serverId is null ? DBNull.Value : serverId;
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            alerts.Add(new AlertHistoryItem(
+                reader.GetInt64(0),
+                reader.GetString(1),
+                reader.GetString(2),
+                reader.GetString(3),
+                reader.GetString(4),
+                reader.GetString(5),
+                reader.GetDouble(6),
+                new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(7), DateTimeKind.Utc)),
+                new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(8), DateTimeKind.Utc)),
+                reader.IsDBNull(9)
+                    ? null
+                    : new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(9), DateTimeKind.Utc)),
+                reader.IsDBNull(10) ? null : reader.GetString(10),
+                reader.IsDBNull(11)
+                    ? null
+                    : new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(11), DateTimeKind.Utc))));
+        }
+
+        return alerts;
+    }
+
+    /// <inheritdoc />
+    public async Task<bool> AcknowledgeAlertAsync(
+        long alertId,
+        string acknowledgedBy,
+        DateTimeOffset acknowledgedAtUtc,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new SqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            UPDATE dbo.Alerts
+            SET Status = N'Acknowledged', AcknowledgedAtUtc = @acknowledgedAt,
+                AcknowledgedBy = @acknowledgedBy
+            WHERE AlertId = @alertId AND Status = N'Open';
+            """;
+        command.Parameters.Add("@acknowledgedAt", SqlDbType.DateTime2).Value = acknowledgedAtUtc.UtcDateTime;
+        command.Parameters.Add("@acknowledgedBy", SqlDbType.NVarChar, 256).Value = acknowledgedBy;
+        command.Parameters.Add("@alertId", SqlDbType.BigInt).Value = alertId;
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
     }
 
     /// <inheritdoc />
@@ -620,13 +893,9 @@ public sealed class SqlServerTelemetryStore : ITelemetryStore
         CancellationToken cancellationToken)
     {
         AgentTelemetryEnvelope envelope = telemetry.Envelope;
-        double? diskUsage = envelope.Disks
-            .Where(disk => disk.UsagePercentage.HasValue)
-            .Select(disk => disk.UsagePercentage!.Value)
-            .Cast<double?>()
-            .Max();
         await using var rulesCommand = CreateCommand(connection, transaction, """
-            SELECT AlertRuleId, MetricName, WarningThreshold, CriticalThreshold, EvaluationWindowSeconds
+            SELECT AlertRuleId, MetricName, WarningThreshold, CriticalThreshold,
+                EvaluationWindowSeconds, RequiredConsecutiveSamples
             FROM dbo.AlertRules WHERE Enabled = 1;
             """);
         var rules = new List<AlertRule>();
@@ -639,7 +908,8 @@ public sealed class SqlServerTelemetryStore : ITelemetryStore
                     reader.GetString(1),
                     reader.GetDouble(2),
                     reader.GetDouble(3),
-                    reader.GetInt32(4)));
+                    reader.GetInt32(4),
+                    reader.GetInt32(5)));
             }
         }
 
@@ -657,19 +927,14 @@ public sealed class SqlServerTelemetryStore : ITelemetryStore
                 continue;
             }
 
-            double? evaluationValue = rule.EvaluationWindowSeconds == 0
-                ? rule.MetricName.Equals("cpu", StringComparison.OrdinalIgnoreCase)
-                    ? envelope.Cpu.UsagePercentage
-                    : rule.MetricName.Equals("memory", StringComparison.OrdinalIgnoreCase)
-                        ? envelope.Memory.UsagePercentage
-                        : diskUsage
-                : await GetSustainedMetricValueAsync(
-                    connection,
-                    transaction,
-                    telemetry,
-                    metricColumn,
-                    rule.EvaluationWindowSeconds,
-                    cancellationToken);
+            double? evaluationValue = await GetSustainedMetricValueAsync(
+                connection,
+                transaction,
+                telemetry,
+                metricColumn,
+                rule.EvaluationWindowSeconds,
+                rule.RequiredConsecutiveSamples,
+                cancellationToken);
             if (evaluationValue is not double value)
             {
                 continue;
@@ -689,26 +954,50 @@ public sealed class SqlServerTelemetryStore : ITelemetryStore
         NormalizedTelemetry telemetry,
         string metricColumn,
         int evaluationWindowSeconds,
+        int requiredConsecutiveSamples,
         CancellationToken cancellationToken)
     {
         DateTime collectedAt = telemetry.Envelope.CollectedAtUtc.UtcDateTime;
         DateTime windowStart = collectedAt.AddSeconds(-evaluationWindowSeconds);
         await using var command = CreateCommand(connection, transaction, $"""
-            SELECT MIN({metricColumn}), MIN(TimestampUtc)
+            SELECT {metricColumn}, TimestampUtc
             FROM dbo.TelemetryMetrics
-            WHERE ServerId = @serverId AND TimestampUtc >= @windowStart AND TimestampUtc <= @collectedAt;
+            WHERE ServerId = @serverId AND TimestampUtc <= @collectedAt
+            ORDER BY TimestampUtc DESC, SequenceNumber DESC;
             """);
         command.Parameters.Add("@serverId", SqlDbType.NVarChar, 64).Value = telemetry.Envelope.ServerId;
-        command.Parameters.Add("@windowStart", SqlDbType.DateTime2).Value = windowStart;
         command.Parameters.Add("@collectedAt", SqlDbType.DateTime2).Value = collectedAt;
+        command.Parameters.Add("@requiredSamples", SqlDbType.Int).Value = requiredConsecutiveSamples;
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        if (!await reader.ReadAsync(cancellationToken) || reader.IsDBNull(0) ||
-            reader.IsDBNull(1) || reader.GetDateTime(1) > windowStart)
+        double? minimum = null;
+        DateTime? oldest = null;
+        int count = 0;
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            if (reader.IsDBNull(0))
+            {
+                return null;
+            }
+
+            double value = reader.GetDouble(0);
+            DateTime timestamp = reader.GetDateTime(1);
+            minimum = minimum is null ? value : Math.Min(minimum.Value, value);
+            oldest = timestamp;
+            count++;
+            if (count >= requiredConsecutiveSamples &&
+                (evaluationWindowSeconds == 0 || timestamp <= windowStart))
+            {
+                break;
+            }
+        }
+
+        if (count < requiredConsecutiveSamples ||
+            (evaluationWindowSeconds > 0 && oldest > windowStart))
         {
             return null;
         }
 
-        return reader.GetDouble(0);
+        return minimum;
     }
 
     private static async Task UpsertAlertAsync(
@@ -716,19 +1005,18 @@ public sealed class SqlServerTelemetryStore : ITelemetryStore
         AlertRule rule, double value, string? severity, CancellationToken cancellationToken)
     {
         await using var select = CreateCommand(connection, transaction, """
-            SELECT AlertId, Severity FROM dbo.Alerts WITH (UPDLOCK, HOLDLOCK)
-            WHERE ServerId = @serverId AND AlertRuleId = @ruleId AND Status = N'Open';
+            SELECT AlertId FROM dbo.Alerts WITH (UPDLOCK, HOLDLOCK)
+            WHERE ServerId = @serverId AND AlertRuleId = @ruleId
+                AND Status IN (N'Open', N'Acknowledged');
             """);
         select.Parameters.Add("@serverId", SqlDbType.NVarChar, 64).Value = telemetry.Envelope.ServerId;
         select.Parameters.Add("@ruleId", SqlDbType.Int).Value = rule.Id;
         long? alertId = null;
-        string? existingSeverity = null;
         await using (var reader = await select.ExecuteReaderAsync(cancellationToken))
         {
             if (await reader.ReadAsync(cancellationToken))
             {
                 alertId = reader.GetInt64(0);
-                existingSeverity = reader.GetString(1);
             }
         }
 
@@ -749,28 +1037,19 @@ public sealed class SqlServerTelemetryStore : ITelemetryStore
             return;
         }
 
-        if (alertId is long activeId && string.Equals(existingSeverity, severity, StringComparison.Ordinal))
+        if (alertId is long activeId)
         {
             await using var update = CreateCommand(connection, transaction, """
-                UPDATE dbo.Alerts SET ObservedValue = @value, LastObservedAtUtc = @now
+                UPDATE dbo.Alerts
+                SET Severity = @severity, ObservedValue = @value, LastObservedAtUtc = @now
                 WHERE AlertId = @alertId;
                 """);
+            update.Parameters.Add("@severity", SqlDbType.NVarChar, 16).Value = severity;
             update.Parameters.Add("@value", SqlDbType.Float).Value = value;
             update.Parameters.Add("@now", SqlDbType.DateTime2).Value = now;
             update.Parameters.Add("@alertId", SqlDbType.BigInt).Value = activeId;
             await update.ExecuteNonQueryAsync(cancellationToken);
             return;
-        }
-
-        if (alertId is long previousId)
-        {
-            await using var resolve = CreateCommand(connection, transaction, """
-                UPDATE dbo.Alerts SET Status = N'Resolved', ResolvedAtUtc = @now
-                WHERE AlertId = @alertId;
-                """);
-            resolve.Parameters.Add("@now", SqlDbType.DateTime2).Value = now;
-            resolve.Parameters.Add("@alertId", SqlDbType.BigInt).Value = previousId;
-            await resolve.ExecuteNonQueryAsync(cancellationToken);
         }
 
         await using var insert = CreateCommand(connection, transaction, """
@@ -997,7 +1276,8 @@ public sealed class SqlServerTelemetryStore : ITelemetryStore
         string MetricName,
         double WarningThreshold,
         double CriticalThreshold,
-        int EvaluationWindowSeconds);
+        int EvaluationWindowSeconds,
+        int RequiredConsecutiveSamples);
     private sealed record ServerStatusUpdate(bool IsLatest, HealthTransition? Transition);
     private sealed record ConnectivitySnapshot(string ServerId, DateTime LastSeenAtUtc, string Status);
 }

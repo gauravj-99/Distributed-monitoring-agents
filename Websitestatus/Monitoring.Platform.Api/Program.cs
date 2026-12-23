@@ -12,6 +12,9 @@ builder.Services.AddOpenApi();
 builder.Services.AddProblemDetails();
 builder.Services.Configure<PlatformOptions>(builder.Configuration.GetSection("Platform"));
 builder.Services.AddPlatformPersistence(builder.Configuration);
+builder.Services.AddSingleton<IAlertManagementStore>(provider =>
+    provider.GetRequiredService<ITelemetryStore>() as IAlertManagementStore
+    ?? throw new InvalidOperationException("The selected persistence provider does not support alert management."));
 builder.Services.AddSingleton(provider =>
     new TelemetryProcessingQueue(
         provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<PlatformOptions>>()
@@ -34,6 +37,7 @@ if (app.Environment.IsDevelopment())
 }
 
 app.MapAgentRegistration();
+app.MapAlertManagement();
 await app.Services.GetRequiredService<IAgentRegistry>().InitializeAsync(app.Lifetime.ApplicationStopping);
 await app.Services.GetRequiredService<ITelemetryStore>().InitializeAsync(app.Lifetime.ApplicationStopping);
 await app.RunAsync();

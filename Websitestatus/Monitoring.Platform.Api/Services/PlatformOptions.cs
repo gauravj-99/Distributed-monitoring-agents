@@ -56,4 +56,7 @@ public sealed class PlatformOptions
 
     /// <summary>Seconds between persisted heartbeat-state evaluations.</summary>
     public int HeartbeatEvaluationIntervalSeconds { get; set; } = 5;
+
+    /// <summary>Secret key required for alert-management endpoints.</summary>
+    public string ManagementApiKey { get; set; } = string.Empty;
 }

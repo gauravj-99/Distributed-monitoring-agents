@@ -6,11 +6,12 @@ using Monitoring.Telemetry.Contracts;
 namespace Monitoring.Platform.Api.Services;
 
 /// <summary>Persists telemetry history and health transitions to the configured SQLite database.</summary>
-public sealed class SqliteTelemetryStore : ITelemetryStore, IDisposable
+public sealed class SqliteTelemetryStore : ITelemetryStore, IAlertManagementStore, IDisposable
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private readonly string _connectionString;
     private readonly int _retentionDays;
+    private readonly int _alertRetentionDays;
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private DateTimeOffset _nextCleanupUtc;
 
@@ -23,9 +24,12 @@ public sealed class SqliteTelemetryStore : ITelemetryStore, IDisposable
             throw new InvalidOperationException("Platform:DatabasePath must be configured.");
         }
 
-        if (platformOptions.TelemetryRetentionDays is < 1 or > 3650)
+        if (platformOptions.TelemetryRetentionDays is < 1 or > 3650 ||
+            platformOptions.TelemetryHourlyRetentionDays < platformOptions.TelemetryRetentionDays ||
+            platformOptions.TelemetryHourlyRetentionDays > 36500)
         {
-            throw new InvalidOperationException("Telemetry retention must be between 1 and 3650 days.");
+            throw new InvalidOperationException(
+                "Hourly telemetry retention must be at least raw retention and no more than 36500 days.");
         }
 
         string fullDatabasePath = Path.GetFullPath(platformOptions.DatabasePath);
@@ -37,6 +41,7 @@ public sealed class SqliteTelemetryStore : ITelemetryStore, IDisposable
             Pooling = false
         }.ToString();
         _retentionDays = platformOptions.TelemetryRetentionDays;
+        _alertRetentionDays = platformOptions.TelemetryHourlyRetentionDays;
     }
 
     /// <inheritdoc />
@@ -80,6 +85,46 @@ public sealed class SqliteTelemetryStore : ITelemetryStore, IDisposable
                 LastSeenAtUtcTicks INTEGER NOT NULL,
                 PRIMARY KEY (ServerId, SessionId)
             );
+            CREATE TABLE IF NOT EXISTS AlertRules (
+                AlertRuleId INTEGER PRIMARY KEY AUTOINCREMENT,
+                RuleName TEXT NOT NULL UNIQUE,
+                MetricName TEXT NOT NULL,
+                WarningThreshold REAL NOT NULL,
+                CriticalThreshold REAL NOT NULL,
+                EvaluationWindowSeconds INTEGER NOT NULL DEFAULT 0,
+                RequiredConsecutiveSamples INTEGER NOT NULL DEFAULT 1,
+                Enabled INTEGER NOT NULL DEFAULT 1,
+                CHECK (EvaluationWindowSeconds >= 0),
+                CHECK (RequiredConsecutiveSamples >= 1),
+                CHECK (WarningThreshold >= 0 AND WarningThreshold <= 100),
+                CHECK (CriticalThreshold > WarningThreshold AND CriticalThreshold <= 100)
+            );
+            CREATE TABLE IF NOT EXISTS Alerts (
+                AlertId INTEGER PRIMARY KEY AUTOINCREMENT,
+                ServerId TEXT NOT NULL,
+                AlertRuleId INTEGER NOT NULL,
+                Severity TEXT NOT NULL CHECK (Severity IN ('Warning', 'Critical')),
+                Status TEXT NOT NULL CHECK (Status IN ('Open', 'Acknowledged', 'Resolved')),
+                ObservedValue REAL NOT NULL,
+                TriggeredAtUnixMilliseconds INTEGER NOT NULL,
+                LastObservedAtUnixMilliseconds INTEGER NOT NULL,
+                AcknowledgedAtUnixMilliseconds INTEGER NULL,
+                AcknowledgedBy TEXT NULL,
+                ResolvedAtUnixMilliseconds INTEGER NULL,
+                FOREIGN KEY (AlertRuleId) REFERENCES AlertRules(AlertRuleId)
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS UX_Alerts_OneOpenPerRule
+                ON Alerts (ServerId, AlertRuleId) WHERE Status IN ('Open', 'Acknowledged');
+            CREATE INDEX IF NOT EXISTS IX_Alerts_Server_Triggered
+                ON Alerts (ServerId, TriggeredAtUnixMilliseconds DESC);
+            INSERT OR IGNORE INTO AlertRules (
+                RuleName, MetricName, WarningThreshold, CriticalThreshold,
+                EvaluationWindowSeconds, RequiredConsecutiveSamples, Enabled)
+            VALUES
+                ('cpu-usage', 'cpu', 80, 95, 0, 1, 1),
+                ('memory-usage', 'memory', 85, 95, 0, 1, 1),
+                ('disk-usage', 'disk', 80, 90, 0, 1, 1),
+                ('heartbeat-offline', 'heartbeat', 0, 1, 0, 1, 1);
             """;
         await command.ExecuteNonQueryAsync(cancellationToken);
         await EnsureConnectivityColumnsAsync(connection, cancellationToken);
@@ -185,6 +230,7 @@ public sealed class SqliteTelemetryStore : ITelemetryStore, IDisposable
                 }
                 HealthTransition? transition = await UpdateLatestHealthAsync(
                     connection, transaction, telemetry, cancellationToken);
+                await EvaluateAlertsAsync(connection, transaction, telemetry, cancellationToken);
                 persisted.Add(new PersistedTelemetry(telemetry, transition));
             }
 
@@ -268,6 +314,14 @@ public sealed class SqliteTelemetryStore : ITelemetryStore, IDisposable
                 update.Parameters.AddWithValue("$previousStatus", snapshot.Status);
                 if (await update.ExecuteNonQueryAsync(cancellationToken) == 1)
                 {
+                    await UpdateHeartbeatAlertAsync(
+                        connection,
+                        transaction,
+                        snapshot.ServerId,
+                        currentStatus == AgentConnectivityStatus.Offline,
+                        lastSeenAtUtc,
+                        nowUtc,
+                        cancellationToken);
                     changes.Add(new ConnectivityStatusChange(
                         snapshot.ServerId,
                         previousStatus,
@@ -283,6 +337,243 @@ public sealed class SqliteTelemetryStore : ITelemetryStore, IDisposable
         {
             _writeLock.Release();
         }
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<AlertRuleConfiguration>> GetAlertRulesAsync(
+        CancellationToken cancellationToken)
+    {
+        var rules = new List<AlertRuleConfiguration>();
+        await using var connection = new SqliteConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT RuleName, MetricName, WarningThreshold, CriticalThreshold,
+                EvaluationWindowSeconds, RequiredConsecutiveSamples, Enabled
+            FROM AlertRules
+            ORDER BY RuleName;
+            """;
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            rules.Add(new AlertRuleConfiguration(
+                reader.GetString(0),
+                reader.GetString(1),
+                reader.GetDouble(2),
+                reader.GetDouble(3),
+                reader.GetInt32(4),
+                reader.GetInt32(5),
+                reader.GetInt64(6) != 0));
+        }
+
+        return rules;
+    }
+
+    /// <inheritdoc />
+    public async Task<bool> UpdateAlertRuleAsync(
+        string ruleName,
+        AlertRuleUpdate update,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new SqliteConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            UPDATE AlertRules
+            SET WarningThreshold = $warning,
+                CriticalThreshold = $critical,
+                EvaluationWindowSeconds = $window,
+                RequiredConsecutiveSamples = $samples,
+                Enabled = $enabled
+            WHERE RuleName = $ruleName;
+            UPDATE Alerts
+            SET Status = 'Resolved',
+                ResolvedAtUnixMilliseconds = CAST(strftime('%s','now') AS INTEGER) * 1000
+            WHERE $enabled = 0
+                AND AlertRuleId = (SELECT AlertRuleId FROM AlertRules WHERE RuleName = $ruleName)
+                AND Status IN ('Open', 'Acknowledged');
+            """;
+        command.Parameters.AddWithValue("$warning", update.WarningThreshold);
+        command.Parameters.AddWithValue("$critical", update.CriticalThreshold);
+        command.Parameters.AddWithValue("$window", update.EvaluationWindowSeconds);
+        command.Parameters.AddWithValue("$samples", update.RequiredConsecutiveSamples);
+        command.Parameters.AddWithValue("$enabled", update.Enabled ? 1 : 0);
+        command.Parameters.AddWithValue("$ruleName", ruleName);
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<AlertHistoryItem>> GetAlertHistoryAsync(
+        string? status,
+        string? serverId,
+        int limit,
+        CancellationToken cancellationToken)
+    {
+        var alerts = new List<AlertHistoryItem>();
+        await using var connection = new SqliteConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT a.AlertId, a.ServerId, r.RuleName, r.MetricName,
+                a.Severity, a.Status, a.ObservedValue, a.TriggeredAtUnixMilliseconds,
+                a.LastObservedAtUnixMilliseconds, a.AcknowledgedAtUnixMilliseconds,
+                a.AcknowledgedBy, a.ResolvedAtUnixMilliseconds
+            FROM Alerts a
+            INNER JOIN AlertRules r ON r.AlertRuleId = a.AlertRuleId
+            WHERE ($status IS NULL OR a.Status = $status)
+                AND ($serverId IS NULL OR a.ServerId = $serverId)
+            ORDER BY a.TriggeredAtUnixMilliseconds DESC, a.AlertId DESC
+            LIMIT $limit;
+            """;
+        command.Parameters.AddWithValue("$status", status is null ? DBNull.Value : status);
+        command.Parameters.AddWithValue("$serverId", serverId is null ? DBNull.Value : serverId);
+        command.Parameters.AddWithValue("$limit", limit);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            alerts.Add(new AlertHistoryItem(
+                reader.GetInt64(0),
+                reader.GetString(1),
+                reader.GetString(2),
+                reader.GetString(3),
+                reader.GetString(4),
+                reader.GetString(5),
+                reader.GetDouble(6),
+                DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(7)),
+                DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(8)),
+                reader.IsDBNull(9)
+                    ? null
+                    : DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(9)),
+                reader.IsDBNull(10) ? null : reader.GetString(10),
+                reader.IsDBNull(11)
+                    ? null
+                    : DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(11))));
+        }
+
+        return alerts;
+    }
+
+    /// <inheritdoc />
+    public async Task<bool> AcknowledgeAlertAsync(
+        long alertId,
+        string acknowledgedBy,
+        DateTimeOffset acknowledgedAtUtc,
+        CancellationToken cancellationToken)
+    {
+        if (acknowledgedAtUtc.Offset != TimeSpan.Zero)
+        {
+            throw new ArgumentException("Alert acknowledgment timestamp must be UTC.", nameof(acknowledgedAtUtc));
+        }
+
+        await using var connection = new SqliteConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            UPDATE Alerts
+            SET Status = 'Acknowledged',
+                AcknowledgedAtUnixMilliseconds = $acknowledgedAt,
+                AcknowledgedBy = $acknowledgedBy
+            WHERE AlertId = $alertId AND Status = 'Open';
+            """;
+        command.Parameters.AddWithValue("$acknowledgedAt", acknowledgedAtUtc.ToUnixTimeMilliseconds());
+        command.Parameters.AddWithValue("$acknowledgedBy", acknowledgedBy);
+        command.Parameters.AddWithValue("$alertId", alertId);
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
+    }
+
+    private static async Task UpdateHeartbeatAlertAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        string serverId,
+        bool isOffline,
+        DateTimeOffset lastSeenAtUtc,
+        DateTimeOffset nowUtc,
+        CancellationToken cancellationToken)
+    {
+        long? ruleId = null;
+        await using (var findRule = connection.CreateCommand())
+        {
+            findRule.Transaction = transaction;
+            findRule.CommandText = """
+                SELECT AlertRuleId FROM AlertRules
+                WHERE RuleName = 'heartbeat-offline' AND Enabled = 1;
+                """;
+            object? result = await findRule.ExecuteScalarAsync(cancellationToken);
+            if (result is not null)
+            {
+                ruleId = Convert.ToInt64(result, System.Globalization.CultureInfo.InvariantCulture);
+            }
+        }
+
+        if (ruleId is null)
+        {
+            return;
+        }
+
+        await using var findAlert = connection.CreateCommand();
+        findAlert.Transaction = transaction;
+        findAlert.CommandText = """
+            SELECT AlertId FROM Alerts
+            WHERE ServerId = $serverId AND AlertRuleId = $ruleId
+                AND Status IN ('Open', 'Acknowledged');
+            """;
+        findAlert.Parameters.AddWithValue("$serverId", serverId);
+        findAlert.Parameters.AddWithValue("$ruleId", ruleId.Value);
+        object? alertResult = await findAlert.ExecuteScalarAsync(cancellationToken);
+        long? alertId = alertResult is null
+            ? null
+            : Convert.ToInt64(alertResult, System.Globalization.CultureInfo.InvariantCulture);
+
+        long now = nowUtc.ToUnixTimeMilliseconds();
+        if (!isOffline)
+        {
+            if (alertId is long existingId)
+            {
+                await using var resolve = connection.CreateCommand();
+                resolve.Transaction = transaction;
+                resolve.CommandText = """
+                    UPDATE Alerts
+                    SET Status = 'Resolved', ResolvedAtUnixMilliseconds = $now
+                    WHERE AlertId = $alertId;
+                    """;
+                resolve.Parameters.AddWithValue("$now", now);
+                resolve.Parameters.AddWithValue("$alertId", existingId);
+                await resolve.ExecuteNonQueryAsync(cancellationToken);
+            }
+
+            return;
+        }
+
+        double offlineSeconds = Math.Max(0, (nowUtc - lastSeenAtUtc).TotalSeconds);
+        if (alertId is long openId)
+        {
+            await using var update = connection.CreateCommand();
+            update.Transaction = transaction;
+            update.CommandText = """
+                UPDATE Alerts
+                SET ObservedValue = $value, LastObservedAtUnixMilliseconds = $now
+                WHERE AlertId = $alertId;
+                """;
+            update.Parameters.AddWithValue("$value", offlineSeconds);
+            update.Parameters.AddWithValue("$now", now);
+            update.Parameters.AddWithValue("$alertId", openId);
+            await update.ExecuteNonQueryAsync(cancellationToken);
+            return;
+        }
+
+        await using var insert = connection.CreateCommand();
+        insert.Transaction = transaction;
+        insert.CommandText = """
+            INSERT INTO Alerts (
+                ServerId, AlertRuleId, Severity, Status, ObservedValue,
+                TriggeredAtUnixMilliseconds, LastObservedAtUnixMilliseconds)
+            VALUES ($serverId, $ruleId, 'Critical', 'Open', $value, $now, $now);
+            """;
+        insert.Parameters.AddWithValue("$serverId", serverId);
+        insert.Parameters.AddWithValue("$ruleId", ruleId.Value);
+        insert.Parameters.AddWithValue("$value", offlineSeconds);
+        insert.Parameters.AddWithValue("$now", now);
+        await insert.ExecuteNonQueryAsync(cancellationToken);
     }
 
     /// <inheritdoc />
@@ -381,6 +672,210 @@ public sealed class SqliteTelemetryStore : ITelemetryStore, IDisposable
         command.Parameters.AddWithValue("$serverId", telemetry.Envelope.ServerId);
         command.Parameters.AddWithValue("$sessionId", telemetry.Source.Datagram.SessionId);
         command.Parameters.AddWithValue("$sequenceNumber", telemetry.Source.Datagram.SequenceNumber);
+    }
+
+    private static async Task EvaluateAlertsAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        NormalizedTelemetry telemetry,
+        CancellationToken cancellationToken)
+    {
+        await using (var latest = connection.CreateCommand())
+        {
+            latest.Transaction = transaction;
+            latest.CommandText = """
+                SELECT CollectedAtUnixMilliseconds
+                FROM LatestServerHealth WHERE ServerId = $serverId;
+                """;
+            latest.Parameters.AddWithValue("$serverId", telemetry.Envelope.ServerId);
+            object? latestTimestamp = await latest.ExecuteScalarAsync(cancellationToken);
+            if (latestTimestamp is null ||
+                Convert.ToInt64(latestTimestamp, System.Globalization.CultureInfo.InvariantCulture) !=
+                telemetry.Envelope.CollectedAtUtc.ToUnixTimeMilliseconds())
+            {
+                return;
+            }
+        }
+
+        var rules = new List<AlertRule>();
+        await using (var selectRules = connection.CreateCommand())
+        {
+            selectRules.Transaction = transaction;
+            selectRules.CommandText = """
+                SELECT AlertRuleId, RuleName, MetricName, WarningThreshold, CriticalThreshold,
+                    EvaluationWindowSeconds, RequiredConsecutiveSamples
+                FROM AlertRules WHERE Enabled = 1;
+                """;
+            await using var reader = await selectRules.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                rules.Add(new AlertRule(
+                    reader.GetInt64(0),
+                    reader.GetString(1),
+                    reader.GetString(2),
+                    reader.GetDouble(3),
+                    reader.GetDouble(4),
+                    reader.GetInt32(5),
+                    reader.GetInt32(6)));
+            }
+        }
+
+        foreach (AlertRule rule in rules)
+        {
+            if (rule.MetricName.Equals("heartbeat", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var samples = new List<(DateTimeOffset Timestamp, double Value)>();
+            bool hasMissingMetric = false;
+            await using (var readSamples = connection.CreateCommand())
+            {
+                readSamples.Transaction = transaction;
+                readSamples.CommandText = """
+                    SELECT CollectedAtUnixMilliseconds, EnvelopeJson
+                    FROM TelemetryHistory
+                    WHERE ServerId = $serverId AND CollectedAtUnixMilliseconds <= $collectedAt
+                    ORDER BY CollectedAtUnixMilliseconds DESC, SequenceNumber DESC;
+                    """;
+                readSamples.Parameters.AddWithValue("$serverId", telemetry.Envelope.ServerId);
+                readSamples.Parameters.AddWithValue(
+                    "$collectedAt", telemetry.Envelope.CollectedAtUtc.ToUnixTimeMilliseconds());
+                await using var reader = await readSamples.ExecuteReaderAsync(cancellationToken);
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    AgentTelemetryEnvelope? envelope =
+                        JsonSerializer.Deserialize<AgentTelemetryEnvelope>(reader.GetString(1), JsonOptions);
+                    if (envelope is null)
+                    {
+                        continue;
+                    }
+
+                    double? value = rule.MetricName.ToLowerInvariant() switch
+                    {
+                        "cpu" => envelope.Cpu.UsagePercentage,
+                        "memory" => envelope.Memory.UsagePercentage,
+                        "disk" => envelope.Disks
+                            .Where(disk => disk.UsagePercentage.HasValue)
+                            .Select(disk => disk.UsagePercentage!.Value)
+                            .Cast<double?>()
+                            .Max(),
+                        _ => null
+                    };
+                    if (value is double metricValue)
+                    {
+                        samples.Add((
+                            DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(0)),
+                            metricValue));
+                    }
+                    else
+                    {
+                        hasMissingMetric = true;
+                        break;
+                    }
+
+                    if (samples.Count >= rule.RequiredConsecutiveSamples &&
+                        (rule.EvaluationWindowSeconds == 0 ||
+                         DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(0)) <=
+                         telemetry.Envelope.CollectedAtUtc.AddSeconds(-rule.EvaluationWindowSeconds)))
+                    {
+                        break;
+                    }
+                }
+            }
+
+            if (hasMissingMetric ||
+                samples.Count < rule.RequiredConsecutiveSamples ||
+                (rule.EvaluationWindowSeconds > 0 &&
+                 samples.Min(sample => sample.Timestamp) >
+                 telemetry.Envelope.CollectedAtUtc.AddSeconds(-rule.EvaluationWindowSeconds)))
+            {
+                continue;
+            }
+
+            double valueToEvaluate = samples.Min(sample => sample.Value);
+            string? severity = valueToEvaluate >= rule.CriticalThreshold
+                ? "Critical"
+                : valueToEvaluate >= rule.WarningThreshold ? "Warning" : null;
+            await UpsertAlertAsync(
+                connection, transaction, telemetry, rule, valueToEvaluate, severity, cancellationToken);
+        }
+    }
+
+    private static async Task UpsertAlertAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        NormalizedTelemetry telemetry,
+        AlertRule rule,
+        double value,
+        string? severity,
+        CancellationToken cancellationToken)
+    {
+        long? alertId;
+        await using (var select = connection.CreateCommand())
+        {
+            select.Transaction = transaction;
+            select.CommandText = """
+                SELECT AlertId FROM Alerts
+                WHERE ServerId = $serverId AND AlertRuleId = $ruleId
+                    AND Status IN ('Open', 'Acknowledged');
+                """;
+            select.Parameters.AddWithValue("$serverId", telemetry.Envelope.ServerId);
+            select.Parameters.AddWithValue("$ruleId", rule.Id);
+            object? result = await select.ExecuteScalarAsync(cancellationToken);
+            alertId = result is null ? null : Convert.ToInt64(result, System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        long now = telemetry.Envelope.CollectedAtUtc.ToUnixTimeMilliseconds();
+        if (severity is null)
+        {
+            if (alertId is long existingId)
+            {
+                await using var resolve = connection.CreateCommand();
+                resolve.Transaction = transaction;
+                resolve.CommandText = """
+                    UPDATE Alerts SET Status = 'Resolved', ResolvedAtUnixMilliseconds = $now
+                    WHERE AlertId = $alertId;
+                    """;
+                resolve.Parameters.AddWithValue("$now", now);
+                resolve.Parameters.AddWithValue("$alertId", existingId);
+                await resolve.ExecuteNonQueryAsync(cancellationToken);
+            }
+
+            return;
+        }
+
+        if (alertId is long activeId)
+        {
+            await using var update = connection.CreateCommand();
+            update.Transaction = transaction;
+            update.CommandText = """
+                UPDATE Alerts SET Severity = $severity, ObservedValue = $value,
+                    LastObservedAtUnixMilliseconds = $now
+                WHERE AlertId = $alertId;
+                """;
+            update.Parameters.AddWithValue("$severity", severity);
+            update.Parameters.AddWithValue("$value", value);
+            update.Parameters.AddWithValue("$now", now);
+            update.Parameters.AddWithValue("$alertId", activeId);
+            await update.ExecuteNonQueryAsync(cancellationToken);
+            return;
+        }
+
+        await using var insert = connection.CreateCommand();
+        insert.Transaction = transaction;
+        insert.CommandText = """
+            INSERT INTO Alerts (
+                ServerId, AlertRuleId, Severity, Status, ObservedValue,
+                TriggeredAtUnixMilliseconds, LastObservedAtUnixMilliseconds)
+            VALUES ($serverId, $ruleId, $severity, 'Open', $value, $now, $now);
+            """;
+        insert.Parameters.AddWithValue("$serverId", telemetry.Envelope.ServerId);
+        insert.Parameters.AddWithValue("$ruleId", rule.Id);
+        insert.Parameters.AddWithValue("$severity", severity);
+        insert.Parameters.AddWithValue("$value", value);
+        insert.Parameters.AddWithValue("$now", now);
+        await insert.ExecuteNonQueryAsync(cancellationToken);
     }
 
     private async Task<HealthTransition?> UpdateLatestHealthAsync(
@@ -487,18 +982,31 @@ public sealed class SqliteTelemetryStore : ITelemetryStore, IDisposable
         SqliteTransaction? transaction,
         CancellationToken cancellationToken)
     {
-        long cutoff = DateTimeOffset.UtcNow.AddDays(-_retentionDays).UtcDateTime.Ticks;
+        DateTimeOffset cutoffUtc = DateTimeOffset.UtcNow.AddDays(-_retentionDays);
+        DateTimeOffset alertCutoffUtc = DateTimeOffset.UtcNow.AddDays(-_alertRetentionDays);
         await using var command = connection.CreateCommand();
         command.Transaction = transaction;
         command.CommandText = """
-            DELETE FROM TelemetryHistory WHERE CollectedAtUnixMilliseconds < $cutoff;
-            DELETE FROM HealthTransitions WHERE ChangedAtUnixMilliseconds < $cutoff;
-            DELETE FROM TelemetrySessionSequences WHERE LastSeenAtUtcTicks < $cutoff;
+            DELETE FROM TelemetryHistory WHERE CollectedAtUnixMilliseconds < $unixCutoff;
+            DELETE FROM HealthTransitions WHERE ChangedAtUnixMilliseconds < $unixCutoff;
+            DELETE FROM TelemetrySessionSequences WHERE LastSeenAtUtcTicks < $ticksCutoff;
+            DELETE FROM Alerts
+            WHERE Status = 'Resolved' AND ResolvedAtUnixMilliseconds < $alertCutoff;
             """;
-        command.Parameters.AddWithValue("$cutoff", cutoff);
+        command.Parameters.AddWithValue("$unixCutoff", cutoffUtc.ToUnixTimeMilliseconds());
+        command.Parameters.AddWithValue("$ticksCutoff", cutoffUtc.UtcDateTime.Ticks);
+        command.Parameters.AddWithValue("$alertCutoff", alertCutoffUtc.ToUnixTimeMilliseconds());
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
     private sealed record SessionSequenceState(long LastSequenceNumber, long LastSeenAtUtcTicks);
     private sealed record ConnectivitySnapshot(string ServerId, long LastSeenAtUnixMilliseconds, string Status);
+    private sealed record AlertRule(
+        long Id,
+        string Name,
+        string MetricName,
+        double WarningThreshold,
+        double CriticalThreshold,
+        int EvaluationWindowSeconds,
+        int RequiredConsecutiveSamples);
 }

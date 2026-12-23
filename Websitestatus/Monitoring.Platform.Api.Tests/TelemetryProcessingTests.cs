@@ -147,6 +147,11 @@ public sealed class TelemetryProcessingTests
             Assert.Equal(AgentConnectivityStatus.Suspected, change.PreviousStatus);
             Assert.Equal(AgentConnectivityStatus.Offline, change.CurrentStatus);
         });
+        IReadOnlyList<AlertHistoryItem> offlineAlerts = await storeFixture.Store.GetAlertHistoryAsync(
+            "Open", "server-1", 50, CancellationToken.None);
+        Assert.Single(offlineAlerts);
+        Assert.Equal("heartbeat-offline", offlineAlerts[0].RuleName);
+        Assert.Equal("Critical", offlineAlerts[0].Severity);
 
         DateTimeOffset restartedAt = firstHeartbeat.AddSeconds(21);
         AgentTelemetryEnvelope restartedEnvelope = CreateEnvelope(
@@ -163,6 +168,8 @@ public sealed class TelemetryProcessingTests
             Assert.Equal(AgentConnectivityStatus.Offline, change.PreviousStatus);
             Assert.Equal(AgentConnectivityStatus.Online, change.CurrentStatus);
         });
+        Assert.Single(await storeFixture.Store.GetAlertHistoryAsync(
+            "Resolved", "server-1", 50, CancellationToken.None));
 
         await using var connection = new SqliteConnection(
             new SqliteConnectionStringBuilder
@@ -240,6 +247,118 @@ public sealed class TelemetryProcessingTests
                 Directory.Delete(directory, recursive: true);
             }
         }
+    }
+
+    [Fact]
+    public async Task AlertsUseSustainedSamplesDeduplicateAcknowledgeAndResolve()
+    {
+        await using var storeFixture = await TelemetryStoreFixture.CreateAsync();
+        await storeFixture.Store.UpdateAlertRuleAsync(
+            "cpu-usage",
+            new AlertRuleUpdate(80, 95, 10, 2, true),
+            CancellationToken.None);
+        DateTimeOffset start = DateTimeOffset.UtcNow;
+
+        await PersistCpuSampleAsync(storeFixture.Store, "server-1", start, 96, 1);
+        Assert.Empty(await storeFixture.Store.GetAlertHistoryAsync(
+            null, "server-1", 50, CancellationToken.None));
+
+        await PersistCpuSampleAsync(storeFixture.Store, "server-1", start.AddSeconds(10), 96, 2);
+        IReadOnlyList<AlertHistoryItem> triggered = await storeFixture.Store.GetAlertHistoryAsync(
+            "Open", "server-1", 50, CancellationToken.None);
+        Assert.Single(triggered);
+        Assert.Equal("Critical", triggered[0].Severity);
+        Assert.Equal("cpu-usage", triggered[0].RuleName);
+
+        Assert.True(await storeFixture.Store.AcknowledgeAlertAsync(
+            triggered[0].AlertId, "operator@example.test", start.AddSeconds(11), CancellationToken.None));
+        Assert.False(await storeFixture.Store.AcknowledgeAlertAsync(
+            triggered[0].AlertId, "operator@example.test", start.AddSeconds(12), CancellationToken.None));
+
+        await PersistCpuSampleAsync(storeFixture.Store, "server-1", start.AddSeconds(15), 85, 3);
+        IReadOnlyList<AlertHistoryItem> acknowledged = await storeFixture.Store.GetAlertHistoryAsync(
+            "Acknowledged", "server-1", 50, CancellationToken.None);
+        Assert.Single(acknowledged);
+        Assert.Equal("Warning", acknowledged[0].Severity);
+        Assert.Equal("operator@example.test", acknowledged[0].AcknowledgedBy);
+
+        await PersistCpuSampleAsync(storeFixture.Store, "server-1", start.AddSeconds(20), 50, 4);
+        IReadOnlyList<AlertHistoryItem> resolved = await storeFixture.Store.GetAlertHistoryAsync(
+            "Resolved", "server-1", 50, CancellationToken.None);
+        Assert.Single(resolved);
+        Assert.NotNull(resolved[0].ResolvedAtUtc);
+
+        await PersistCpuSampleAsync(storeFixture.Store, "server-1", start.AddSeconds(25), 96, 5);
+        await PersistCpuSampleAsync(storeFixture.Store, "server-1", start.AddSeconds(35), 96, 6);
+        IReadOnlyList<AlertHistoryItem> history = await storeFixture.Store.GetAlertHistoryAsync(
+            null, "server-1", 50, CancellationToken.None);
+        Assert.Equal(2, history.Count);
+        Assert.Single(history, alert => alert.Status == "Open");
+        Assert.Single(history, alert => alert.Status == "Resolved");
+    }
+
+    [Fact]
+    public async Task SqliteRestartRetentionKeepsRecentTelemetryRows()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), $"telemetry-retention-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        string databasePath = Path.Combine(directory, "platform.db");
+        try
+        {
+            var options = Options.Create(new PlatformOptions
+            {
+                DatabasePath = databasePath,
+                TelemetryRetentionDays = 30
+            });
+            using (var initialStore = new SqliteTelemetryStore(options))
+            {
+                await initialStore.InitializeAsync(CancellationToken.None);
+                await PersistCpuSampleAsync(
+                    initialStore,
+                    "server-retention",
+                    DateTimeOffset.UtcNow,
+                    20,
+                    1);
+            }
+
+            using var restartedStore = new SqliteTelemetryStore(options);
+            await restartedStore.InitializeAsync(CancellationToken.None);
+
+            await using var connection = new SqliteConnection(
+                new SqliteConnectionStringBuilder
+                {
+                    DataSource = databasePath,
+                    Pooling = false
+                }.ToString());
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = "SELECT COUNT(*) FROM TelemetryHistory;";
+            Assert.Equal(1L, (long)(await command.ExecuteScalarAsync())!);
+        }
+        finally
+        {
+            if (Directory.Exists(directory))
+            {
+                Directory.Delete(directory, recursive: true);
+            }
+        }
+    }
+
+    private static async Task PersistCpuSampleAsync(
+        SqliteTelemetryStore store,
+        string serverId,
+        DateTimeOffset timestamp,
+        double cpu,
+        long sequenceNumber)
+    {
+        AgentTelemetryEnvelope envelope = CreateEnvelope(
+            serverId, timestamp, HealthStatus.Good, HealthStatus.Good) with
+        {
+            Cpu = new CpuTelemetry(cpu, HealthStatus.Good)
+        };
+        NormalizedTelemetry telemetry = TelemetryEnvelopeNormalizer.Normalize(
+            CreateMessage(envelope, sequenceNumber));
+        await store.PersistBatchAsync([telemetry], CancellationToken.None);
     }
 
     [Fact]

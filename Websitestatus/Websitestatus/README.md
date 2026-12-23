@@ -74,8 +74,8 @@ bounded in-process event channel
 processing; if downstream consumers fall behind, the newest event is dropped
 and measured. A downstream component can consume events through
 `TelemetryEventPublisher.ReadAllAsync`. The event channel is not durable, and
-there is currently no SignalR, external broker, alert-delivery integration, or
-telemetry-history query endpoint.
+there is currently no SignalR, external broker, alert-notification integration,
+or telemetry-metric-history query endpoint.
 
 ## Heartbeat connectivity
 
@@ -98,6 +98,71 @@ new session and returns to `Online` at the next evaluation after its next valid
 packet. Scheduled maintenance-window suppression is not implemented yet; use
 these states as reachability information, not as a machine-power assertion.
 
+## Alert evaluation and management
+
+The latest sample for each server in a persisted batch is evaluated against
+enabled rules. Fresh databases seed CPU thresholds at warning 80% / critical
+95%, memory at 85% / 95%, disk at 80% / 90%, and an Offline heartbeat rule.
+Existing SQL Server threshold values are preserved on upgrade so local rule
+changes are not silently overwritten. Rules include an evaluation-window
+duration and a minimum consecutive-sample count. For a duration window, the
+samples must span the whole window and every value in the window must meet the
+threshold; a missing disk reading is not treated as a zero reading.
+
+An active alert is deduplicated by server and rule. New qualifying samples
+update the same alert, including severity escalation or reduction. Dropping
+below the warning threshold resolves it; disabling a rule resolves its active
+alerts. Acknowledgment records the operator and UTC time but does not stop
+evaluation or resolution. Resolved alerts remain in history subject to
+retention. Offline heartbeat alerts are critical and resolve when valid
+telemetry resumes. Alert evaluation is persisted with the telemetry transaction
+for metric rules; heartbeat alerts are updated when connectivity state changes.
+Notifications and delivery retries are not implemented.
+
+Alert-management endpoints require HTTPS and the configured
+`Platform__ManagementApiKey` sent in an `X-Management-Key` header. If no key is
+configured, these endpoints return `503`; registration and telemetry continue
+to work. Supply the key through a secret manager or environment configuration,
+not source-controlled settings:
+
+```powershell
+$keyBytes = New-Object byte[] 32
+$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+$rng.GetBytes($keyBytes)
+$env:Platform__ManagementApiKey = [Convert]::ToBase64String($keyBytes)
+$rng.Dispose()
+```
+
+Configure the key in the API process environment before starting the API. The
+key can be used to list/update rules and inspect, acknowledge, or filter alert
+history:
+
+```powershell
+$headers = @{ "X-Management-Key" = $env:Platform__ManagementApiKey }
+Invoke-RestMethod 'https://localhost:7443/api/alert-rules' -Headers $headers
+Invoke-RestMethod 'https://localhost:7443/api/alerts?status=Open' -Headers $headers
+
+$body = @{
+    WarningThreshold = 80
+    CriticalThreshold = 95
+    EvaluationWindowSeconds = 15
+    RequiredConsecutiveSamples = 4
+    Enabled = $true
+} | ConvertTo-Json
+Invoke-RestMethod -Method Put `
+    'https://localhost:7443/api/alert-rules/cpu-usage' `
+    -Headers $headers -ContentType 'application/json' -Body $body
+
+$acknowledgment = @{ AcknowledgedBy = 'operator' } | ConvertTo-Json
+Invoke-RestMethod -Method Post `
+    'https://localhost:7443/api/alerts/1/acknowledge' `
+    -Headers $headers -ContentType 'application/json' -Body $acknowledgment
+```
+
+Alert rules, acknowledgments, and history are also stored in `AlertRules` and
+`Alerts` for SQL Server and SQLite, so administrators can inspect them directly
+in the selected database.
+
 The SQL Server schema includes `Servers`, `AgentConfigurations`,
 `TelemetryMetrics`, `ServerStatus`, `TelemetrySessionSequences`,
 `HealthTransitions`, `AlertRules`, `Alerts`, and `TelemetryMetricsHourly`.
@@ -110,11 +175,9 @@ retention cleanup; they have a unique
 `(ServerId, SessionId, SequenceNumber)` constraint. Hourly CPU, memory, and
 disk and network-rate aggregates store min/max/average/count. Disk aggregates
 use the maximum reported volume-usage percentage per sample; network rates sum
-the reported interfaces per sample. Default CPU, memory, and disk
-threshold rules trigger at warning 80% and critical 95%; rule thresholds and
-evaluation windows are configurable in `AlertRules`. A non-zero evaluation
-window triggers only after the metric has remained above threshold across the
-configured window. The initial raw-history retention is 30 days and hourly
+the reported interfaces per sample. Rule thresholds, evaluation windows,
+required consecutive samples, and enablement are configurable through the
+alert-management API or `AlertRules`. The initial raw-history retention is 30 days and hourly
 aggregate retention is 365 days; set
 `Platform__TelemetryRetentionDays` and
 `Platform__TelemetryHourlyRetentionDays` to change them. Expired data is pruned
@@ -249,7 +312,9 @@ Configure `Platform__TelemetryHost`, `Platform__UdpPort`, and
 `Platform__HeartbeatSuspectedAfterSeconds`,
 `Platform__HeartbeatOfflineAfterSeconds`, and
 `Platform__HeartbeatEvaluationIntervalSeconds` through environment variables
-as needed. In SQLite local mode, `Platform__DatabasePath` selects the local file.
+as needed. Set `Platform__ManagementApiKey` through a secret store to enable
+alert-management endpoints. In SQLite local mode, `Platform__DatabasePath`
+selects the local file.
 Production API hosting must use a trusted HTTPS certificate.
 
 ## Run the agent locally
