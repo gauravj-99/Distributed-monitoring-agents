@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.HttpResults;
+using Monitoring.Platform.Api.Services;
 
 namespace Monitoring.Platform.Api.Endpoints;
 
@@ -11,7 +12,9 @@ internal static class ManagementApiAuthorization
     public static bool TryAuthorize(
         HttpRequest request,
         string configuredKey,
-        out IResult? failure)
+        string requiredScope,
+        out IResult? failure,
+        bool allowDashboardScope = true)
     {
         failure = null;
         if (!request.IsHttps)
@@ -21,6 +24,25 @@ internal static class ManagementApiAuthorization
                 detail: "Management API requests are accepted only over HTTPS.",
                 statusCode: StatusCodes.Status400BadRequest);
             return false;
+        }
+
+        if (request.HttpContext.User.Identity?.IsAuthenticated == true && allowDashboardScope)
+        {
+            bool hasScope = request.HttpContext.User.Claims
+                .Where(claim => claim.Type is "scp" or "scope")
+                .SelectMany(claim => claim.Value.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+                .Contains(requiredScope, StringComparer.Ordinal);
+            if (!hasScope)
+            {
+                failure = TypedResults.Problem(
+                    title: "Forbidden",
+                    detail: "The access token does not grant the required dashboard scope.",
+                    statusCode: StatusCodes.Status403Forbidden);
+                return false;
+            }
+
+            request.HttpContext.Response.Headers.CacheControl = "no-store";
+            return true;
         }
 
         if (string.IsNullOrWhiteSpace(configuredKey))

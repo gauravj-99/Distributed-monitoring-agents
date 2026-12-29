@@ -25,6 +25,15 @@ public sealed record AlertHistoryItem(
     string? AcknowledgedBy,
     DateTimeOffset? ResolvedAtUtc);
 
+/// <summary>A persisted alert trigger or resolution awaiting realtime delivery.</summary>
+public sealed record AlertLifecycleEvent(
+    string EventType,
+    long AlertId,
+    string ServerId,
+    string RuleName,
+    string Severity,
+    DateTimeOffset OccurredAtUtc);
+
 /// <summary>Configuration fields that can be changed on an existing alert rule.</summary>
 public sealed record AlertRuleUpdate(
     double WarningThreshold,
@@ -70,6 +79,11 @@ public interface IAlertManagementStore
         DateTimeOffset? toUtc,
         int page,
         int pageSize,
+        CancellationToken cancellationToken);
+
+    /// <summary>Returns alert lifecycle events recorded at or after the supplied UTC time.</summary>
+    Task<IReadOnlyList<AlertLifecycleEvent>> GetAlertLifecycleEventsAsync(
+        DateTimeOffset fromUtc,
         CancellationToken cancellationToken);
 
     /// <summary>Acknowledges an open alert; acknowledged alerts remain active until resolved.</summary>

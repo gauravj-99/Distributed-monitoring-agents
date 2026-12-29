@@ -119,7 +119,9 @@ public sealed class TelemetryProcessingService : BackgroundService
                 envelope.CollectedAtUtc,
                 envelope,
                 null,
-                envelope.OverallHealth));
+                envelope.OverallHealth,
+                SessionId: persisted.Telemetry.Source.Datagram.SessionId,
+                SequenceNumber: persisted.Telemetry.Source.Datagram.SequenceNumber));
 
             if (persisted.HealthTransition is HealthTransition transition)
             {

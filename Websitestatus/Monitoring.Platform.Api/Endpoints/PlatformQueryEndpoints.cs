@@ -64,6 +64,7 @@ public static class PlatformQueryEndpoints
     private static async Task<IResult> GetServersAsync(
         HttpRequest request,
         IOptions<PlatformOptions> options,
+        IOptions<MonitoringAuthenticationOptions> authentication,
         IPlatformQueryService queryService,
         string? search,
         string? connectivityStatus,
@@ -73,7 +74,7 @@ public static class PlatformQueryEndpoints
         CancellationToken cancellationToken)
     {
         if (!ManagementApiAuthorization.TryAuthorize(
-                request, options.Value.ManagementApiKey, out IResult? failure))
+                request, options.Value.ManagementApiKey, authentication.Value.RequiredScope, out IResult? failure))
         {
             return failure!;
         }
@@ -122,12 +123,13 @@ public static class PlatformQueryEndpoints
     private static async Task<IResult> GetServerAsync(
         HttpRequest request,
         IOptions<PlatformOptions> options,
+        IOptions<MonitoringAuthenticationOptions> authentication,
         IPlatformQueryService queryService,
         string serverId,
         CancellationToken cancellationToken)
     {
         if (!ManagementApiAuthorization.TryAuthorize(
-                request, options.Value.ManagementApiKey, out IResult? failure))
+                request, options.Value.ManagementApiKey, authentication.Value.RequiredScope, out IResult? failure))
         {
             return failure!;
         }
@@ -152,12 +154,13 @@ public static class PlatformQueryEndpoints
     private static async Task<IResult> GetLatestTelemetryAsync(
         HttpRequest request,
         IOptions<PlatformOptions> options,
+        IOptions<MonitoringAuthenticationOptions> authentication,
         IPlatformQueryService queryService,
         string serverId,
         CancellationToken cancellationToken)
     {
         if (!ManagementApiAuthorization.TryAuthorize(
-                request, options.Value.ManagementApiKey, out IResult? failure))
+                request, options.Value.ManagementApiKey, authentication.Value.RequiredScope, out IResult? failure))
         {
             return failure!;
         }
@@ -183,6 +186,7 @@ public static class PlatformQueryEndpoints
     private static async Task<IResult> GetTelemetryHistoryAsync(
         HttpRequest request,
         IOptions<PlatformOptions> options,
+        IOptions<MonitoringAuthenticationOptions> authentication,
         IPlatformQueryService queryService,
         string serverId,
         DateTimeOffset? fromUtc,
@@ -192,7 +196,7 @@ public static class PlatformQueryEndpoints
         CancellationToken cancellationToken)
     {
         if (!ManagementApiAuthorization.TryAuthorize(
-                request, options.Value.ManagementApiKey, out IResult? failure))
+                request, options.Value.ManagementApiKey, authentication.Value.RequiredScope, out IResult? failure))
         {
             return failure!;
         }

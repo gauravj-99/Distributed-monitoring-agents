@@ -262,6 +262,8 @@ public sealed class SqlServerTelemetryStore : ITelemetryStore, IAlertManagementS
                     ON dbo.Alerts (ServerId, TriggeredAtUtc DESC) INCLUDE (Status, Severity);
             IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.Alerts') AND name = N'IX_Alerts_Resolved')
                 CREATE INDEX IX_Alerts_Resolved ON dbo.Alerts (ResolvedAtUtc) WHERE Status = N'Resolved';
+            IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'dbo.Alerts') AND name = N'IX_Alerts_TriggeredAt')
+                CREATE INDEX IX_Alerts_TriggeredAt ON dbo.Alerts (TriggeredAtUtc);
 
             IF NOT EXISTS (SELECT 1 FROM dbo.AlertRules WITH (UPDLOCK, HOLDLOCK) WHERE RuleName = N'cpu-usage')
                 INSERT INTO dbo.AlertRules (RuleName, MetricName, WarningThreshold, CriticalThreshold, EvaluationWindowSeconds, RequiredConsecutiveSamples, Enabled)
@@ -888,6 +890,53 @@ public sealed class SqlServerTelemetryStore : ITelemetryStore, IAlertManagementS
         }
 
         return new PagedResponse<AlertHistoryItem>(alerts, page, pageSize, totalCount);
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<AlertLifecycleEvent>> GetAlertLifecycleEventsAsync(
+        DateTimeOffset fromUtc,
+        CancellationToken cancellationToken)
+    {
+        if (fromUtc.Offset != TimeSpan.Zero)
+        {
+            throw new ArgumentException("Alert event query time must be UTC.", nameof(fromUtc));
+        }
+
+        var events = new List<AlertLifecycleEvent>();
+        await using var connection = new SqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT EventType, AlertId, ServerId, RuleName, Severity, OccurredAtUtc
+            FROM (
+                SELECT N'Triggered' AS EventType, a.AlertId, a.ServerId, r.RuleName, a.Severity,
+                    a.TriggeredAtUtc AS OccurredAtUtc
+                FROM dbo.Alerts a
+                INNER JOIN dbo.AlertRules r ON r.AlertRuleId = a.AlertRuleId
+                WHERE a.TriggeredAtUtc >= @fromUtc
+                UNION ALL
+                SELECT N'Resolved' AS EventType, a.AlertId, a.ServerId, r.RuleName, a.Severity,
+                    a.ResolvedAtUtc AS OccurredAtUtc
+                FROM dbo.Alerts a
+                INNER JOIN dbo.AlertRules r ON r.AlertRuleId = a.AlertRuleId
+                WHERE a.Status = N'Resolved' AND a.ResolvedAtUtc >= @fromUtc
+            ) changes
+            ORDER BY OccurredAtUtc, AlertId, EventType;
+            """;
+        command.Parameters.Add("@fromUtc", SqlDbType.DateTime2).Value = fromUtc.UtcDateTime;
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            events.Add(new AlertLifecycleEvent(
+                reader.GetString(0),
+                reader.GetInt64(1),
+                reader.GetString(2),
+                reader.GetString(3),
+                reader.GetString(4),
+                new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(5), DateTimeKind.Utc))));
+        }
+
+        return events;
     }
 
     /// <inheritdoc />

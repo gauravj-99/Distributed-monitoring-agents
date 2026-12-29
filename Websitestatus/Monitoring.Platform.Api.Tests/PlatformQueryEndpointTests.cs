@@ -2,13 +2,18 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
+using System.Security.Claims;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using Microsoft.AspNetCore.SignalR;
 using Monitoring.Platform.Api.Endpoints;
 using Monitoring.Platform.Api.Models;
 using Monitoring.Platform.Api.Services;
@@ -105,6 +110,25 @@ public sealed class PlatformQueryEndpointTests
         Assert.Single(alerts.Items);
         Assert.Equal("Open", alerts.Items[0].Status);
 
+        var acknowledgmentRequest = new AcknowledgeAlertRequest
+        {
+            AcknowledgedBy = "untrusted client-supplied name"
+        };
+        using var scopedAcknowledgment = new HttpRequestMessage(
+            HttpMethod.Post,
+            $"https://localhost/api/v1/alerts/{alerts.Items[0].AlertId}/acknowledge")
+        {
+            Content = JsonContent.Create(acknowledgmentRequest)
+        };
+        scopedAcknowledgment.Headers.Add("X-Test-Auth", "dashboard-scope");
+        using HttpResponseMessage acknowledgmentResponse =
+            await fixture.Client.SendAsync(scopedAcknowledgment);
+        Assert.Equal(HttpStatusCode.OK, acknowledgmentResponse.StatusCode);
+        AlertHistoryItem acknowledgedAlert = Assert.Single(
+            await fixture.Store.GetAlertHistoryAsync(
+                "Acknowledged", serverId, 10, CancellationToken.None));
+        Assert.Equal("dashboard-test-user", acknowledgedAlert.AcknowledgedBy);
+
         var ruleRequest = new UpsertAlertRuleRequest
         {
             RuleName = "custom-cpu",
@@ -140,6 +164,68 @@ public sealed class PlatformQueryEndpointTests
             JsonContent.Create(ruleRequest with { MetricName = "uptime" }));
         using HttpResponseMessage invalidRuleResponse = await fixture.Client.SendAsync(invalidRuleRequest);
         Assert.Equal(HttpStatusCode.BadRequest, invalidRuleResponse.StatusCode);
+
+        using var scopedRuleWrite = new HttpRequestMessage(
+            HttpMethod.Post,
+            "https://localhost/api/v1/alerts/rules")
+        {
+            Content = JsonContent.Create(ruleRequest)
+        };
+        scopedRuleWrite.Headers.Add("X-Test-Auth", "dashboard-scope");
+        using HttpResponseMessage scopedRuleWriteResponse =
+            await fixture.Client.SendAsync(scopedRuleWrite);
+        Assert.Equal(HttpStatusCode.Unauthorized, scopedRuleWriteResponse.StatusCode);
+    }
+
+    [Fact]
+    public async Task AlertLifecycleQueryReturnsPersistedTriggerAndResolutionEvents()
+    {
+        await using var fixture = await ApiFixture.CreateAsync();
+        string serverId = await fixture.RegisterServerAsync();
+        DateTimeOffset timestamp = DateTimeOffset.UtcNow;
+        await fixture.PersistSampleAsync(serverId, timestamp, sequenceNumber: 1, cpu: 99);
+        await fixture.PersistSampleAsync(serverId, timestamp.AddSeconds(1), sequenceNumber: 2, cpu: 10);
+
+        IReadOnlyList<AlertLifecycleEvent> events =
+            await fixture.Store.GetAlertLifecycleEventsAsync(
+                timestamp.AddSeconds(-1), CancellationToken.None);
+
+        Assert.Contains(events, alertEvent => alertEvent.EventType == "Triggered");
+        Assert.Contains(events, alertEvent => alertEvent.EventType == "Resolved");
+    }
+
+    [Fact]
+    public async Task MonitoringHubNegotiationRequiresTheDashboardScope()
+    {
+        await using var fixture = await ApiFixture.CreateAsync();
+        using var anonymousRequest = new HttpRequestMessage(
+            HttpMethod.Post, "https://localhost/hubs/monitoring/negotiate?negotiateVersion=1");
+        using HttpResponseMessage anonymousResponse = await fixture.Client.SendAsync(anonymousRequest);
+        Assert.Equal(HttpStatusCode.Unauthorized, anonymousResponse.StatusCode);
+
+        using var wrongScopeRequest = new HttpRequestMessage(
+            HttpMethod.Post, "https://localhost/hubs/monitoring/negotiate?negotiateVersion=1");
+        wrongScopeRequest.Headers.Add("X-Test-Auth", "authenticated");
+        using HttpResponseMessage wrongScopeResponse = await fixture.Client.SendAsync(wrongScopeRequest);
+        Assert.Equal(HttpStatusCode.Forbidden, wrongScopeResponse.StatusCode);
+
+        using var scopedRequest = new HttpRequestMessage(
+            HttpMethod.Post, "https://localhost/hubs/monitoring/negotiate?negotiateVersion=1");
+        scopedRequest.Headers.Add("X-Test-Auth", "dashboard-scope");
+        using HttpResponseMessage scopedResponse = await fixture.Client.SendAsync(scopedRequest);
+        Assert.Equal(HttpStatusCode.OK, scopedResponse.StatusCode);
+
+        using var scopedApiRequest = new HttpRequestMessage(
+            HttpMethod.Get, "https://localhost/api/v1/servers");
+        scopedApiRequest.Headers.Add("X-Test-Auth", "dashboard-scope");
+        using HttpResponseMessage scopedApiResponse = await fixture.Client.SendAsync(scopedApiRequest);
+        Assert.Equal(HttpStatusCode.OK, scopedApiResponse.StatusCode);
+
+        using var wrongScopeApiRequest = new HttpRequestMessage(
+            HttpMethod.Get, "https://localhost/api/v1/servers");
+        wrongScopeApiRequest.Headers.Add("X-Test-Auth", "authenticated");
+        using HttpResponseMessage wrongScopeApiResponse = await fixture.Client.SendAsync(wrongScopeApiRequest);
+        Assert.Equal(HttpStatusCode.Forbidden, wrongScopeApiResponse.StatusCode);
     }
 
     private sealed class ApiFixture : IAsyncDisposable
@@ -187,13 +273,25 @@ public sealed class PlatformQueryEndpointTests
             builder.WebHost.UseTestServer();
             builder.Services.Configure<PlatformOptions>(configured =>
                 configured.ManagementApiKey = ManagementKey);
+            builder.Services.Configure<MonitoringAuthenticationOptions>(_ => { });
             builder.Services.ConfigureHttpJsonOptions(configured =>
                 configured.SerializerOptions.Converters.Add(new System.Text.Json.Serialization.JsonStringEnumConverter()));
+            builder.Services
+                .AddAuthentication("Test")
+                .AddScheme<AuthenticationSchemeOptions, TestAuthenticationHandler>("Test", _ => { });
+            builder.Services.AddAuthorization(options => options.AddPolicy(
+                "DashboardUser",
+                policy => policy.RequireAuthenticatedUser().RequireClaim("scp", "access_as_user")));
+            builder.Services.AddSignalR();
             builder.Services.AddSingleton<IPlatformQueryService>(new PlatformQueryService(store));
             builder.Services.AddSingleton<IAlertManagementStore>(store);
             var app = builder.Build();
+            app.UseAuthentication();
+            app.UseAuthorization();
             app.MapPlatformQueries();
             app.MapAlertManagement();
+            app.MapHub<MonitoringHub>("/hubs/monitoring")
+                .RequireAuthorization("DashboardUser");
             await app.StartAsync();
 
             return new ApiFixture(directory, registry, store, app, app.GetTestClient());
@@ -272,6 +370,36 @@ public sealed class PlatformQueryEndpointTests
             if (Directory.Exists(_directory))
             {
                 Directory.Delete(_directory, recursive: true);
+            }
+        }
+
+        private sealed class TestAuthenticationHandler : AuthenticationHandler<AuthenticationSchemeOptions>
+        {
+            public TestAuthenticationHandler(
+                IOptionsMonitor<AuthenticationSchemeOptions> options,
+                ILoggerFactory logger,
+                UrlEncoder encoder)
+                : base(options, logger, encoder)
+            {
+            }
+
+            protected override Task<AuthenticateResult> HandleAuthenticateAsync()
+            {
+                if (!Request.Headers.TryGetValue("X-Test-Auth", out var testAuth))
+                {
+                    return Task.FromResult(AuthenticateResult.NoResult());
+                }
+
+                var claims = new List<Claim> { new(ClaimTypes.Name, "dashboard-test-user") };
+                if (testAuth == "dashboard-scope")
+                {
+                    claims.Add(new Claim("scp", "access_as_user"));
+                }
+
+                var identity = new ClaimsIdentity(claims, Scheme.Name);
+                var principal = new ClaimsPrincipal(identity);
+                var ticket = new AuthenticationTicket(principal, Scheme.Name);
+                return Task.FromResult(AuthenticateResult.Success(ticket));
             }
         }
     }

@@ -74,8 +74,8 @@ bounded in-process event channel
 processing; if downstream consumers fall behind, the newest event is dropped
 and measured. A downstream component can consume events through
 `TelemetryEventPublisher.ReadAllAsync`. The event channel is not durable, and
-there is currently no SignalR, external broker, alert-notification integration,
-or telemetry-metric-history query endpoint.
+downstream consumers must tolerate dropped live updates when its bounded queue
+fills. The HTTP API provides persisted telemetry history.
 
 ## Heartbeat connectivity
 
@@ -117,19 +117,22 @@ evaluation or resolution. Resolved alerts remain in history subject to
 retention. Offline heartbeat alerts are critical and resolve when valid
 telemetry resumes. Alert evaluation is persisted with the telemetry transaction
 for metric rules; heartbeat alerts are updated when connectivity state changes.
-Notifications and delivery retries are not implemented.
+SignalR dashboard notifications are connection-scoped and not a durable delivery
+mechanism; clients reload alert state from the HTTP API after reconnecting.
 
 ## HTTP API
 
 The versioned API uses the `/api/v1` prefix. Existing `/api` registration and
 alert-management routes remain available for compatibility. Server, telemetry,
-alert, and rule-management endpoints require HTTPS and the configured
-`Platform__ManagementApiKey` sent in an `X-Management-Key` header. If no key is
-configured, these endpoints return `503`; an invalid or missing key returns
-`401`. Registration uses its bearer credential instead. Health checks are
-public and return `503` if the configured persistence database cannot be
-reached. Supply the management key through a secret manager or environment
-configuration, not source-controlled settings:
+and alert-history reads and alert acknowledgment require HTTPS and either a
+valid scoped dashboard token or the configured `Platform__ManagementApiKey`
+sent in an `X-Management-Key` header. Alert-rule updates remain management-key
+only. If neither authentication option is available, a key-only endpoint
+returns `503`; an invalid or missing key returns `401`. Registration uses its
+agent bearer credential instead. Health checks are public and return `503` if
+the configured persistence database cannot be reached. Supply the management
+key through a secret manager or environment configuration, not
+source-controlled settings:
 
 ```powershell
 $keyBytes = New-Object byte[] 32
@@ -350,9 +353,9 @@ Configure `Platform__TelemetryHost`, `Platform__UdpPort`, and
 `Platform__HeartbeatSuspectedAfterSeconds`,
 `Platform__HeartbeatOfflineAfterSeconds`, and
 `Platform__HeartbeatEvaluationIntervalSeconds` through environment variables
-as needed. Set `Platform__ManagementApiKey` through a secret store to enable
-alert-management endpoints. In SQLite local mode, `Platform__DatabasePath`
-selects the local file.
+as needed. Set `Platform__ManagementApiKey` through a secret store for key-based access to
+management endpoints. In SQLite local mode, `Platform__DatabasePath` selects
+the local file.
 Production API hosting must use a trusted HTTPS certificate.
 
 ## Run the agent locally
@@ -428,3 +431,71 @@ dotnet test .\Monitoring.Platform.Api.Tests\Monitoring.Platform.Api.Tests.csproj
 
 The API tests target .NET 11 because the available environment does not have
 the .NET 10 ASP.NET Core runtime installed.
+
+## SignalR dashboard and Angular client
+
+The Angular dashboard lives in `Monitoring.Dashboard`. It uses the versioned
+HTTP API for server lists, latest samples, the latest 100 history samples, and
+alert acknowledgment. It connects to `/hubs/monitoring` for live updates and
+subscribes only to the selected server. SignalR's default transport negotiation
+uses WebSockets when possible and falls back to supported transports.
+
+The hub sends:
+
+| SignalR event | Payload | Delivery behavior |
+|---|---|---|
+| `ReceiveServerMetrics` | Latest `TelemetrySampleResponse` | Coalesced to at most one sample per server per second |
+| `ReceiveServerStatus` | Health or connectivity change | Sent only to subscribers of that server |
+| `ReceiveAlert` | Persisted alert trigger | Sent only to subscribers of that server |
+| `ResolveAlert` | Persisted alert resolution | Sent only to subscribers of that server |
+
+Hub connections and dashboard HTTP requests use Entra ID access tokens. The
+API validates the token issuer and audience and requires the delegated scope
+`access_as_user` by default. Existing `X-Management-Key` clients remain
+supported; never put that server-side key in Angular. Scoped dashboard tokens
+can read server, telemetry, and alert data and acknowledge alerts. Creating or
+changing alert rules remains management-key only. Dashboard OIDC and
+SignalR are disabled until both authority and audience are configured, so the
+API can still run locally without Entra settings.
+
+Register an API app in Entra ID, expose a delegated API scope named
+`access_as_user`, and register an SPA client with the redirect URI
+`http://localhost:4200`. In the API app configuration, set the API audience to
+the app's Application ID URI (commonly `api://<API_CLIENT_ID>`). Configure
+these non-secret values in the API process environment:
+
+```powershell
+$env:Authentication__Authority = "https://login.microsoftonline.com/<TENANT_ID>/v2.0"
+$env:Authentication__Audience = "api://<API_CLIENT_ID>"
+$env:Authentication__RequiredScope = "access_as_user"
+$env:Dashboard__AllowedOrigins__0 = "http://localhost:4200"
+```
+
+In `Monitoring.Dashboard/src/environments/environment.ts`, replace the
+placeholder authority, SPA client ID, and API scope with the same Entra tenant,
+SPA application ID, and `api://<API_CLIENT_ID>/access_as_user` scope. These
+client IDs and URLs are public identifiers, not secrets. Do not add a client
+secret to the SPA.
+
+Run the API from the solution directory with its normal SQLite Development
+configuration, then start the dashboard in another terminal:
+
+```powershell
+Set-Location .\Monitoring.Dashboard
+npm ci
+npm start
+```
+
+Open `http://localhost:4200`, sign in, and select a server. An authenticated
+dashboard user can see all registered servers; this is a single-tenant
+visibility model because the current database has no tenant/server ownership
+mapping. Add a tenant authorization model before using this setup for
+cross-tenant isolation. Serve both API and dashboard over HTTPS in production
+and configure exact dashboard origins under `Dashboard:AllowedOrigins`.
+
+Live metric updates are intentionally coalesced rather than broadcasting every
+raw sample to every connected dashboard. Alert lifecycle events are read from
+persisted storage and routed to per-server groups. SignalR notifications are
+not a durable client queue; the dashboard reloads state through HTTP after
+sign-in, and again after reconnect when the user selects a server. This setup
+targets a single API instance and does not configure a SignalR backplane.

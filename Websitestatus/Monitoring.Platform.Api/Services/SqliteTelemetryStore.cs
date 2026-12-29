@@ -119,6 +119,11 @@ public sealed class SqliteTelemetryStore : ITelemetryStore, IAlertManagementStor
                 ON Alerts (ServerId, AlertRuleId) WHERE Status IN ('Open', 'Acknowledged');
             CREATE INDEX IF NOT EXISTS IX_Alerts_Server_Triggered
                 ON Alerts (ServerId, TriggeredAtUnixMilliseconds DESC);
+            CREATE INDEX IF NOT EXISTS IX_Alerts_TriggeredAt
+                ON Alerts (TriggeredAtUnixMilliseconds);
+            CREATE INDEX IF NOT EXISTS IX_Alerts_ResolvedAt
+                ON Alerts (ResolvedAtUnixMilliseconds)
+                WHERE ResolvedAtUnixMilliseconds IS NOT NULL;
             INSERT OR IGNORE INTO AlertRules (
                 RuleName, MetricName, WarningThreshold, CriticalThreshold,
                 EvaluationWindowSeconds, RequiredConsecutiveSamples, Enabled)
@@ -764,6 +769,54 @@ public sealed class SqliteTelemetryStore : ITelemetryStore, IAlertManagementStor
         }
 
         return new PagedResponse<AlertHistoryItem>(alerts, page, pageSize, totalCount);
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<AlertLifecycleEvent>> GetAlertLifecycleEventsAsync(
+        DateTimeOffset fromUtc,
+        CancellationToken cancellationToken)
+    {
+        if (fromUtc.Offset != TimeSpan.Zero)
+        {
+            throw new ArgumentException("Alert event query time must be UTC.", nameof(fromUtc));
+        }
+
+        var events = new List<AlertLifecycleEvent>();
+        await using var connection = new SqliteConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT EventType, AlertId, ServerId, RuleName, Severity, OccurredAtUnixMilliseconds
+            FROM (
+                SELECT 'Triggered' AS EventType, a.AlertId, a.ServerId, r.RuleName, a.Severity,
+                    a.TriggeredAtUnixMilliseconds AS OccurredAtUnixMilliseconds
+                FROM Alerts a
+                INNER JOIN AlertRules r ON r.AlertRuleId = a.AlertRuleId
+                WHERE a.TriggeredAtUnixMilliseconds >= $fromUtc
+                UNION ALL
+                SELECT 'Resolved' AS EventType, a.AlertId, a.ServerId, r.RuleName, a.Severity,
+                    a.ResolvedAtUnixMilliseconds AS OccurredAtUnixMilliseconds
+                FROM Alerts a
+                INNER JOIN AlertRules r ON r.AlertRuleId = a.AlertRuleId
+                WHERE a.Status = 'Resolved'
+                    AND a.ResolvedAtUnixMilliseconds >= $fromUtc
+            )
+            ORDER BY OccurredAtUnixMilliseconds, AlertId, EventType;
+            """;
+        command.Parameters.AddWithValue("$fromUtc", fromUtc.ToUnixTimeMilliseconds());
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            events.Add(new AlertLifecycleEvent(
+                reader.GetString(0),
+                reader.GetInt64(1),
+                reader.GetString(2),
+                reader.GetString(3),
+                reader.GetString(4),
+                DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(5))));
+        }
+
+        return events;
     }
 
     /// <inheritdoc />

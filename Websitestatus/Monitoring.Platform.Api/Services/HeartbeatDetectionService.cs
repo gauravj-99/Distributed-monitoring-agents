@@ -6,6 +6,7 @@ namespace Monitoring.Platform.Api.Services;
 public sealed class HeartbeatDetectionService : BackgroundService
 {
     private readonly ITelemetryStore _store;
+    private readonly TelemetryEventPublisher _eventPublisher;
     private readonly int _suspectedAfterSeconds;
     private readonly int _offlineAfterSeconds;
     private readonly TimeSpan _evaluationInterval;
@@ -15,6 +16,7 @@ public sealed class HeartbeatDetectionService : BackgroundService
     public HeartbeatDetectionService(
         IOptions<PlatformOptions> options,
         ITelemetryStore store,
+        TelemetryEventPublisher eventPublisher,
         ILogger<HeartbeatDetectionService> logger)
     {
         PlatformOptions platformOptions = options.Value;
@@ -28,6 +30,7 @@ public sealed class HeartbeatDetectionService : BackgroundService
         }
 
         _store = store;
+        _eventPublisher = eventPublisher;
         _suspectedAfterSeconds = platformOptions.HeartbeatSuspectedAfterSeconds;
         _offlineAfterSeconds = platformOptions.HeartbeatOfflineAfterSeconds;
         _evaluationInterval = TimeSpan.FromSeconds(platformOptions.HeartbeatEvaluationIntervalSeconds);
@@ -48,6 +51,14 @@ public sealed class HeartbeatDetectionService : BackgroundService
                 stoppingToken);
             foreach (ConnectivityStatusChange change in changes)
             {
+                _eventPublisher.TryPublish(new TelemetryPlatformEvent(
+                    TelemetryPlatformEventKind.ConnectivityChanged,
+                    change.ServerId,
+                    nowUtc,
+                    null,
+                    null,
+                    null,
+                    change));
                 _logger.LogInformation(
                     "Agent {ServerId} connectivity changed from {PreviousStatus} to {CurrentStatus}; last valid telemetry was received at {LastSeenAtUtc}.",
                     change.ServerId,

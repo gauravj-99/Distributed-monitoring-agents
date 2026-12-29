@@ -93,13 +93,15 @@ public static class AlertManagementEndpoints
     private static async Task<IResult> GetLegacyAlertHistoryAsync(
         HttpRequest request,
         IOptions<PlatformOptions> options,
+        IOptions<MonitoringAuthenticationOptions> authentication,
         IAlertManagementStore store,
         string? status,
         string? serverId,
         int? limit,
         CancellationToken cancellationToken)
     {
-        if (!ManagementApiAuthorization.TryAuthorize(request, options.Value.ManagementApiKey, out IResult? failure))
+        if (!ManagementApiAuthorization.TryAuthorize(
+                request, options.Value.ManagementApiKey, authentication.Value.RequiredScope, out IResult? failure))
         {
             return failure!;
         }
@@ -140,6 +142,7 @@ public static class AlertManagementEndpoints
     private static async Task<IResult> GetPagedAlertHistoryAsync(
         HttpRequest request,
         IOptions<PlatformOptions> options,
+        IOptions<MonitoringAuthenticationOptions> authentication,
         IAlertManagementStore store,
         string? status,
         string? serverId,
@@ -149,7 +152,8 @@ public static class AlertManagementEndpoints
         int? pageSize,
         CancellationToken cancellationToken)
     {
-        if (!ManagementApiAuthorization.TryAuthorize(request, options.Value.ManagementApiKey, out IResult? failure))
+        if (!ManagementApiAuthorization.TryAuthorize(
+                request, options.Value.ManagementApiKey, authentication.Value.RequiredScope, out IResult? failure))
         {
             return failure!;
         }
@@ -195,17 +199,30 @@ public static class AlertManagementEndpoints
     private static async Task<IResult> AcknowledgeAlertAsync(
         HttpRequest request,
         IOptions<PlatformOptions> options,
+        IOptions<MonitoringAuthenticationOptions> authentication,
         IAlertManagementStore store,
         long alertId,
         AcknowledgeAlertRequest body,
         CancellationToken cancellationToken)
     {
-        if (!ManagementApiAuthorization.TryAuthorize(request, options.Value.ManagementApiKey, out IResult? failure))
+        if (!ManagementApiAuthorization.TryAuthorize(
+                request, options.Value.ManagementApiKey, authentication.Value.RequiredScope, out IResult? failure))
         {
             return failure!;
         }
 
-        if (alertId < 1 || string.IsNullOrWhiteSpace(body.AcknowledgedBy) || body.AcknowledgedBy.Length > 256)
+        string? requestedBy = body.AcknowledgedBy?.Trim();
+        string acknowledgedBy = request.HttpContext.User.Identity?.IsAuthenticated == true
+            ? request.HttpContext.User.FindFirst("preferred_username")?.Value
+                ?? request.HttpContext.User.Identity.Name
+                ?? request.HttpContext.User.FindFirst("oid")?.Value
+                ?? "authenticated user"
+            : requestedBy ?? string.Empty;
+        if (alertId < 1 ||
+            string.IsNullOrWhiteSpace(acknowledgedBy) ||
+            acknowledgedBy.Length > 256 ||
+            (request.HttpContext.User.Identity?.IsAuthenticated != true &&
+             (string.IsNullOrWhiteSpace(requestedBy) || requestedBy.Length > 256)))
         {
             return TypedResults.Problem(
                 title: "Invalid acknowledgment",
@@ -214,7 +231,7 @@ public static class AlertManagementEndpoints
         }
 
         bool acknowledged = await store.AcknowledgeAlertAsync(
-            alertId, body.AcknowledgedBy.Trim(), DateTimeOffset.UtcNow, cancellationToken);
+            alertId, acknowledgedBy, DateTimeOffset.UtcNow, cancellationToken);
         return acknowledged
             ? TypedResults.Ok(new { alertId, status = "Acknowledged" })
             : TypedResults.Problem(
@@ -226,10 +243,12 @@ public static class AlertManagementEndpoints
     private static async Task<IResult> GetAlertRulesAsync(
         HttpRequest request,
         IOptions<PlatformOptions> options,
+        IOptions<MonitoringAuthenticationOptions> authentication,
         IAlertManagementStore store,
         CancellationToken cancellationToken)
     {
-        if (!ManagementApiAuthorization.TryAuthorize(request, options.Value.ManagementApiKey, out IResult? failure))
+        if (!ManagementApiAuthorization.TryAuthorize(
+                request, options.Value.ManagementApiKey, authentication.Value.RequiredScope, out IResult? failure))
         {
             return failure!;
         }
@@ -241,12 +260,18 @@ public static class AlertManagementEndpoints
     private static async Task<IResult> UpdateAlertRuleAsync(
         HttpRequest request,
         IOptions<PlatformOptions> options,
+        IOptions<MonitoringAuthenticationOptions> authentication,
         IAlertManagementStore store,
         string ruleName,
         AlertRuleUpdate update,
         CancellationToken cancellationToken)
     {
-        if (!ManagementApiAuthorization.TryAuthorize(request, options.Value.ManagementApiKey, out IResult? failure))
+        if (!ManagementApiAuthorization.TryAuthorize(
+                request,
+                options.Value.ManagementApiKey,
+                authentication.Value.RequiredScope,
+                out IResult? failure,
+                allowDashboardScope: false))
         {
             return failure!;
         }
@@ -281,11 +306,17 @@ public static class AlertManagementEndpoints
     private static async Task<IResult> UpsertAlertRuleAsync(
         HttpRequest request,
         IOptions<PlatformOptions> options,
+        IOptions<MonitoringAuthenticationOptions> authentication,
         IAlertManagementStore store,
         UpsertAlertRuleRequest body,
         CancellationToken cancellationToken)
     {
-        if (!ManagementApiAuthorization.TryAuthorize(request, options.Value.ManagementApiKey, out IResult? failure))
+        if (!ManagementApiAuthorization.TryAuthorize(
+                request,
+                options.Value.ManagementApiKey,
+                authentication.Value.RequiredScope,
+                out IResult? failure,
+                allowDashboardScope: false))
         {
             return failure!;
         }

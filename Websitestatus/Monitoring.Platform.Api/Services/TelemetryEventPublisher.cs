@@ -11,7 +11,9 @@ public enum TelemetryPlatformEventKind
     /// <summary>A new telemetry envelope was persisted.</summary>
     TelemetryPersisted,
     /// <summary>The server's computed health status changed.</summary>
-    HealthChanged
+    HealthChanged,
+    /// <summary>The server's heartbeat connectivity status changed.</summary>
+    ConnectivityChanged
 }
 
 /// <summary>An event available to downstream in-process consumers.</summary>
@@ -19,9 +21,12 @@ public sealed record TelemetryPlatformEvent(
     TelemetryPlatformEventKind Kind,
     string ServerId,
     DateTimeOffset OccurredAtUtc,
-    AgentTelemetryEnvelope Envelope,
+    AgentTelemetryEnvelope? Envelope,
     HealthStatus? PreviousHealth,
-    HealthStatus CurrentHealth);
+    HealthStatus? CurrentHealth,
+    ConnectivityStatusChange? ConnectivityChange = null,
+    string? SessionId = null,
+    long? SequenceNumber = null);
 
 /// <summary>Publishes telemetry events through a bounded, non-blocking in-process channel.</summary>
 public sealed class TelemetryEventPublisher : IDisposable

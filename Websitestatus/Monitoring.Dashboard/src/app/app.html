@@ -1,0 +1,184 @@
+<main class="page">
+  <header class="topbar">
+    <div>
+      <p class="eyebrow">MONITORING PLATFORM</p>
+      <h1>Infrastructure overview</h1>
+      <p class="subheading">Live health, connectivity, and active alerts.</p>
+    </div>
+    @if (accountName()) {
+      <div class="user-actions">
+        <span>{{ accountName() }}</span>
+        <button class="button button-secondary" type="button" (click)="signOut()">Sign out</button>
+      </div>
+    }
+  </header>
+
+  @if (!authentication.isConfigured) {
+    <section class="notice notice-warning">
+      <h2>Entra sign-in is not configured</h2>
+      <p>
+        Set the authority, SPA client ID, and API scope in
+        <code>src/environments/environment.ts</code>, then configure the matching API
+        authority, audience, required scope, and dashboard origin.
+      </p>
+    </section>
+  } @else if (!accountName()) {
+    <section class="welcome panel">
+      <div>
+        <h2>Sign in to view your servers</h2>
+        <p>Dashboard data is available only to authenticated users.</p>
+      </div>
+      <button class="button" type="button" (click)="signIn()">Sign in with Microsoft</button>
+    </section>
+  } @else {
+    @if (error()) {
+      <div class="notice notice-error" role="alert">{{ error() }}</div>
+    }
+    @if (notification()) {
+      <div class="notice notice-info" role="status">{{ notification() }}</div>
+    }
+
+    <section class="toolbar panel">
+      <label for="server-select">Monitored server</label>
+      <select
+        id="server-select"
+        [value]="selectedServerId()"
+        (change)="onServerChange($event)"
+        [disabled]="servers().length === 0"
+      >
+        @for (server of servers(); track server.serverId) {
+          <option [value]="server.serverId">{{ server.machineName }} ({{ server.serverId }})</option>
+        }
+      </select>
+      <span class="muted">{{ servers().length }} registered</span>
+    </section>
+
+    @if (selectedServer(); as server) {
+      <section class="server-heading">
+        <div>
+          <h2>{{ server.machineName }}</h2>
+          <p>{{ server.hostname }} · {{ server.operatingSystem }} · Agent {{ server.agentVersion }}</p>
+        </div>
+        <div class="status-pills">
+          <span class="pill" [class]="healthClass(server.currentHealth)">
+            {{ server.currentHealth }}
+          </span>
+          <span class="pill" [class]="connectivityClass(server.connectivityStatus)">
+            {{ server.connectivityStatus }}
+          </span>
+        </div>
+      </section>
+
+      <section class="metric-grid" aria-label="Latest server metrics">
+        <article class="metric-card panel">
+          <p class="metric-label">CPU utilization</p>
+          <strong>{{ latestMetrics()?.cpu?.usagePercentage ?? '--' }}<small>%</small></strong>
+          <span>Latest persisted sample</span>
+        </article>
+        <article class="metric-card panel">
+          <p class="metric-label">Memory utilization</p>
+          <strong>{{ latestMetrics()?.memory?.usagePercentage ?? '--' }}<small>%</small></strong>
+          <span>Physical memory used</span>
+        </article>
+        <article class="metric-card panel">
+          <p class="metric-label">Disk usage</p>
+          <strong>{{ maxDiskUsage() ?? '--' }}<small>%</small></strong>
+          <span>Highest reported volume</span>
+        </article>
+        <article class="metric-card panel">
+          <p class="metric-label">Network receive</p>
+          <strong>{{ receiveRate() }}<small> B/s</small></strong>
+          <span>Rate from counter deltas</span>
+        </article>
+      </section>
+      <p class="sample-time">
+        Last sample:
+        {{ latestMetrics()?.collectedAtUtc ? (latestMetrics()!.collectedAtUtc | date:'medium') : 'No sample yet' }}
+      </p>
+      <section class="panel history-panel">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">RECENT ACTIVITY</p>
+            <h2>Telemetry history</h2>
+          </div>
+        </div>
+        @if (history().length === 0) {
+          <p class="empty-state">No telemetry samples are available for this server.</p>
+        } @else {
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Collected</th>
+                  <th>CPU</th>
+                  <th>Memory</th>
+                  <th>Health</th>
+                </tr>
+              </thead>
+              <tbody>
+                @for (sample of recentHistory(); track sample.sessionId + ':' + sample.sequenceNumber) {
+                  <tr>
+                    <td>{{ sample.timestampUtc | date:'short' }}</td>
+                    <td>{{ sample.metrics.cpu.usagePercentage }}%</td>
+                    <td>{{ sample.metrics.memory.usagePercentage }}%</td>
+                    <td><span class="pill" [class]="healthClass(sample.overallHealth)">{{ sample.overallHealth }}</span></td>
+                  </tr>
+                }
+              </tbody>
+            </table>
+          </div>
+        }
+      </section>
+    } @else {
+      <section class="notice notice-info">No servers are registered yet.</section>
+    }
+
+    <section class="panel alerts-panel">
+      <div class="section-heading">
+        <div>
+          <p class="eyebrow">ATTENTION</p>
+          <h2>Active alerts</h2>
+        </div>
+        <span class="count">{{ alerts().length }}</span>
+      </div>
+      @if (alerts().length === 0) {
+        <p class="empty-state">No active alerts.</p>
+      } @else {
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Server</th>
+                <th>Rule</th>
+                <th>Severity</th>
+                <th>Observed</th>
+                <th>Triggered</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              @for (alert of alerts(); track alert.alertId) {
+                <tr>
+                  <td>{{ alert.serverId }}</td>
+                  <td>{{ alert.ruleName }}</td>
+                  <td><span class="pill" [class]="healthClass(alert.severity)">{{ alert.severity }}</span></td>
+                  <td>{{ alert.observedValue }}{{ alert.metricName === 'heartbeat' ? ' s' : '%' }}</td>
+                  <td>{{ alert.triggeredAtUtc | date:'short' }}</td>
+                  <td>
+                    @if (alert.status === 'Open') {
+                      <button class="button button-small button-secondary" type="button" (click)="acknowledge(alert)">
+                        Acknowledge
+                      </button>
+                    } @else {
+                      <span class="muted">{{ alert.status }}</span>
+                    }
+                  </td>
+                </tr>
+              }
+            </tbody>
+          </table>
+        </div>
+      }
+    </section>
+  }
+</main>
